@@ -2,8 +2,12 @@
 # (cmd.exe / ping.exe), nothing mocked.
 #
 #   powershell -NoProfile -File .\ParallelKit.Harness.ps1
+#   powershell -NoProfile -File .\ParallelKit.Harness.ps1 -Section AO,BB
 #
-# Exit code 0 = all passed, 1 = any failed.
+# Exit code 0 = all passed, 1 = any failed. -Section runs only those sections,
+# plus A (the setup), for working on one area. That isn't a full pass, and the
+# last line says so.
+param([string[]]$Section = @())
 
 $ErrorActionPreference = "Stop"
 # The whole suite runs under strict mode: a host project may well use it,
@@ -44,6 +48,25 @@ function Test-Skip {
     }
 }
 
+# -File passes AO,BB as one string.
+$script:onlySections = @($Section | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() })
+$allSections = @([regex]::Matches([System.IO.File]::ReadAllText($PSCommandPath), "(?m)^if \(Test-HarnessSection '([A-Z]+)'") | ForEach-Object { $_.Groups[1].Value })
+$badSections = @($script:onlySections | Where-Object { $allSections -notcontains $_ })
+if ($badSections.Count -gt 0) {
+    Write-Host ("No such section: " + ($badSections -join ', ') + ". -Section takes names from: " + ($allSections -join ', ') + ".") -ForegroundColor Red
+    exit 1
+}
+
+function Test-HarnessSection {
+    # Whether to run a section; prints its heading if so. The sections' bodies
+    # aren't indented: they run in the script's own scope, and they're most of
+    # the file.
+    param([string]$Name, [string]$Title)
+    if ($script:onlySections.Count -gt 0 -and $Name -ne 'A' -and $script:onlySections -notcontains $Name) { return $false }
+    Write-Host ("=== " + $Name + ": " + $Title + " ===") -ForegroundColor Cyan
+    return $true
+}
+
 # Every message the kit emits lands here instead of on the console.
 $script:messages = [System.Collections.Generic.List[hashtable]]::new()
 $messageSink = $script:messages
@@ -73,19 +96,151 @@ function Get-HarnessDouble {
     return ($Value * 2)
 }
 
+# What more than one section uses. A section's own helpers and setup stay in
+# it; anything a second section needs goes here, so -Section can run either on
+# its own (section BH checks that).
+$cscExe = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$kitPath = Join-Path $PSScriptRoot "ParallelKit.ps1"
+# The same list is the Export-ModuleMember list at the end of ParallelKit.ps1;
+# keep the two in step.
+$publicFunctions = @('Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-ParallelKit', 'Register-PkCancellationSource',
+    'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',
+    'Get-PkAbortTriggerLabel', 'Invoke-PkRun', 'ConvertTo-PkArgumentString', 'Start-PkProcess', 'Stop-PkProcessTree',
+    'Wait-PkProcess', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout', 'Invoke-PkProcessDispatch', 'Invoke-PkProcessBatch',
+    'Invoke-PkRunspaceJobs', 'Test-PkWorkerSafety')
+# cmd exits at once, but the ping it starts with `start /b` keeps the output
+# pipe open about 3 s longer.
+$heldArgs = '/d /c echo before& start /b ping -n 4 127.0.0.1 >nul& echo after'
+
+function Invoke-HarnessOneGroupDispatch {
+    # One group, $JobCount jobs, with the given starter/finalize.
+    param([scriptblock]$JobStarter, [scriptblock]$JobFinalize, [int]$JobCount = 1, [hashtable]$Done)
+    $feed = @{ Given = $false }
+    $count = $JobCount
+    return Invoke-PkProcessDispatch -MaxConcurrent 2 -AbortTimeoutSeconds 2 -JobStarter $JobStarter -JobFinalize $JobFinalize `
+        -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return @{ Name = 'one' } }.GetNewClosure() `
+        -JobBuilder { param($g) return @(1..$count | ForEach-Object { @{ FilePath = $cmdExe; Arguments = '/c exit 0' } }) }.GetNewClosure() `
+        -GroupCompleteCallback { param($group) $Done.Groups++ }.GetNewClosure()
+}
+
+function Invoke-LimitGroup {
+    # One group of jobs through the dispatcher. Logs each finalized job.
+    param([hashtable[]]$Jobs, [hashtable]$Extra = @{})
+    $log = [System.Collections.Generic.List[object]]::new()
+    $feed = @{ Given = $false }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $dispatchParams = @{
+        MaxConcurrent = 6; AbortTimeoutSeconds = 30
+        GroupProvider = { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure()
+        JobBuilder    = { param($g) return $Jobs }.GetNewClosure()
+        JobFinalize   = {
+            param($job, $q)
+            $done = $null
+            if ($job['Proc'] -is [System.Diagnostics.Process]) { $done = Complete-PkProcess -Job $job }
+            $exit = $null
+            if ($null -ne $done) { $exit = $done.ExitCode }
+            $log.Add([pscustomobject]@{ Name = $job['Name']; TimedOut = $job['TimedOut']; ExitCode = $exit; At = $sw.Elapsed.TotalSeconds })
+            if ($job['Retry'] -gt 0) { $job['Retry']--; $q.Enqueue($job) }
+        }.GetNewClosure()
+    }
+    foreach ($k in $Extra.Keys) { $dispatchParams[$k] = $Extra[$k] }
+    $result = $null
+    $problem = $null
+    try { $result = Invoke-PkProcessDispatch @dispatchParams } catch { $problem = [string]$_ }
+    return @{ Log = $log; Result = $result; Problem = $problem; Secs = $sw.Elapsed.TotalSeconds }
+}
+
+# The pings a test started, told apart by their -n count.
+function Get-LimitPing { param([int]$N) return @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -like ("*-n " + $N + " 127.0.0.1*") }) }
+function Get-LimitPingCount { param([int]$N) return @(Get-LimitPing $N).Count }
+function Stop-StrayPings {
+    param([int]$N)
+    Get-LimitPing $N | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+function Get-StartMessageCount { param([string]$Like) return @($script:messages | Where-Object { $_.Message -like $Like }).Count }
+
+# Held commands' pings carry -w 4321, so a section can find and kill its own.
+function Stop-HarnessTaggedPings {
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w 4321 %'")) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+function New-HarnessHeldCommand([int]$Seconds, $Key) {
+    return @{ FilePath = $cmdExe; Arguments = ('/d /c echo held& start /b ping -n ' + ($Seconds + 1) + ' -w 4321 127.0.0.1 >nul'); Key = $Key }
+}
+
+if (-not ([System.Management.Automation.PSTypeName]'PkHarnessJobProbe').Type) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PkHarnessJobProbe {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    // null when the process can't be opened (already gone).
+    public static object InJob(int pid, IntPtr job) {
+        IntPtr h = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) { return null; }
+        try { bool r; if (!IsProcessInJob(h, job, out r)) { return null; } return r; }
+        finally { CloseHandle(h); }
+    }
+}
+'@
+}
+
+if (-not ([System.Management.Automation.PSTypeName]'PkHarnessProcSec').Type) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+public static class PkHarnessProcSec {
+    [DllImport("advapi32.dll")]
+    static extern uint SetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, IntPtr owner, IntPtr group, byte[] dacl, IntPtr sacl);
+    // Everyone: everything but PROCESS_TERMINATE. Returns the Win32 error, 0 = done.
+    public static uint DenyTerminate(IntPtr handle) {
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var dacl = new RawAcl(2, 2);
+        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, 0x1FFFFE, everyone, false, null));
+        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessDenied, 0x0001, everyone, false, null));
+        byte[] bytes = new byte[dacl.BinaryLength];
+        dacl.GetBinaryForm(bytes, 0);
+        return SetSecurityInfo(handle, 6 /* SE_KERNEL_OBJECT */, 4 /* DACL_SECURITY_INFORMATION */, IntPtr.Zero, IntPtr.Zero, bytes, IntPtr.Zero);
+    }
+}
+'@
+}
+function Protect-HarnessPingChild {
+    # Waits for the ping that $Parent started and makes it refuse to be
+    # terminated. Returns its Process, or $null if it couldn't.
+    param([System.Diagnostics.Process]$Parent)
+    $child = $null
+    for ($i = 0; $i -lt 50 -and $null -eq $child; $i++) {
+        Start-Sleep -Milliseconds 100
+        $child = Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $Parent.Id + " AND Name = 'PING.EXE'")
+    }
+    if ($null -eq $child) { return $null }
+    $childProc = [System.Diagnostics.Process]::GetProcessById([int]$child.ProcessId)
+    if ([PkHarnessProcSec]::DenyTerminate($childProc.Handle) -ne 0) { return $null }
+    return $childProc
+}
+
 # ==============================================================================
-Write-Host "=== A: setup ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'A' "setup") {
 $init = Initialize-ParallelKit -MaxConcurrentProcesses 8
 Test-Assert ($init.AbortHandler -eq $true)    "abort handler registers"
 Test-Assert ($init.ChildProcessJob -eq $true) "child-process job object initializes"
+# For PkHarnessJobProbe, in several sections. Here because A always runs, and
+# the handle exists only once the Job Object has been set up.
+$jobHandle = [PkChildProcessJob].GetField('_job', [System.Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
 Test-Assert ($init.ThreadPool -eq $true)      "ThreadPool is still `$true, for scripts that check it"
 $w = 0; $io = 0
 [System.Threading.ThreadPool]::GetMinThreads([ref]$w, [ref]$io)
 Test-Assert ($w -eq $poolMinBefore -and $io -eq $poolIoBefore) ("Initialize-ParallelKit leaves the thread pool's minimum alone (" + $w + "/" + $io + ", was " + $poolMinBefore + "/" + $poolIoBefore + ")")
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== B: runspace jobs - results, concurrency cap, messages, shared functions ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'B' "runspace jobs - results, concurrency cap, messages, shared functions") {
 Reset-Harness
 $track = @{ Cur = 0; Max = 0 }
 $gate  = [object]::new()
@@ -111,9 +266,10 @@ Test-Assert (@($script:messages | Where-Object { $_.Message -like 'worker * done
 Test-Assert ($out.CrashedCount -eq 0 -and -not $out.Aborted -and $out.ForceStoppedCount -eq 0) "a clean run reports no crashes, no abort, nothing force-stopped"
 Test-Assert ([PkState]::SourceCount -eq 0) "the run's own cancellation source is unregistered afterwards"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== C: runspace jobs - lazy provider, crash handling, bad input ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'C' "runspace jobs - lazy provider, crash handling, bad input") {
 Reset-Harness
 $feed = @{ Next = 1 }
 $provider = { if ($feed.Next -gt 5) { return $null }; $j = @{ Id = $feed.Next }; $feed.Next++; return $j }.GetNewClosure()
@@ -176,9 +332,10 @@ Test-Assert $threw "a job key the worker doesn't declare fails with a clear mess
 $emptyOut = Invoke-PkRunspaceJobs -WorkerScript { param($Id) } -JobParams ([System.Collections.Generic.List[hashtable]]::new()) -MaxParallel 1
 Test-Assert ($emptyOut.CrashedCount -eq 0 -and -not $emptyOut.Aborted) "an empty job list returns immediately"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== D: runspace jobs - abort ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'D' "runspace jobs - abort") {
 Reset-Harness
 # Cooperative workers: stop as soon as they see the cancel.
 $worker = {
@@ -217,9 +374,10 @@ Test-Assert ($out.ForceStoppedCount -eq 2) "workers that ignore the cancel are f
 Test-Assert (@($script:messages | Where-Object { $_.Message -like '*Force-stopping 2 job(s)*' }).Count -eq 1) "the force-stop is announced"
 Test-Assert ($sw.Elapsed.TotalSeconds -lt 4) ("force-stopped workers are abandoned, not waited for (took " + [math]::Round($sw.Elapsed.TotalSeconds, 1) + "s; the workers sleep 6s)")
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== E: single processes ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'E' "single processes") {
 Reset-Harness
 $r = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/c echo hello& echo oops 1>&2& exit 3'
 Test-Assert ($r.ExitCode -eq 3) "exit code is captured"
@@ -256,7 +414,6 @@ Test-Assert ((ConvertTo-PkArgumentString @('C:\no\spaces\')) -eq 'C:\no\spaces\'
 $argvExe = Join-Path $env:TEMP ("pk-argv-" + [guid]::NewGuid().ToString("N") + ".exe")
 $argvSrc = [System.IO.Path]::ChangeExtension($argvExe, '.cs')
 [System.IO.File]::WriteAllText($argvSrc, 'public static class PkArgv { public static void Main(string[] args) { foreach (string a in args) { System.Console.WriteLine("[" + a + "]"); } } }')
-$cscExe = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $csc = $null
 try { $csc = Invoke-PkProcessWithTimeout -FilePath $cscExe -Arguments (ConvertTo-PkArgumentString @('/nologo', ('/out:' + $argvExe), $argvSrc)) } catch { Write-Host "  csc.exe failed to run: $_" }
 [System.IO.File]::Delete($argvSrc)
@@ -306,9 +463,10 @@ $threw = $false
 try { $null = Invoke-PkProcessBatch -OutputEncoding 'no-such-encoding' -Commands @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) } catch { $threw = ($_.ToString() -like "*'no-such-encoding' isn't an encoding*") }
 Test-Assert $threw "an unknown -OutputEncoding fails the call with a clear message"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== F: process batch ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'F' "process batch") {
 Reset-Harness
 $commands = @(0..5 | ForEach-Object { @{ FilePath = $cmdExe; Arguments = ('/c echo item' + $_ + '& exit ' + $_); Tag = $_ } })
 $commands += @{ FilePath = 'C:\no\such\program.exe'; Arguments = ''; Tag = 99 }
@@ -328,9 +486,10 @@ $emptyBatch = $null
 try { $emptyBatch = Invoke-PkProcessBatch -Commands $noCommands -MaxConcurrent 2 } catch { Write-Host "  empty batch threw: $_" }
 Test-Assert ($null -ne $emptyBatch -and $emptyBatch.Results.Count -eq 0 -and -not $emptyBatch.Aborted) "a batch given `$null (an empty foreach) returns no results"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== G: process dispatch - groups, limits, retries ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'G' "process dispatch - groups, limits, retries") {
 Reset-Harness
 # 4 groups: 3 jobs, 0 jobs, 2 jobs, 1 job (which is retried once).
 $groupDefs = @(
@@ -410,9 +569,10 @@ $dispatch = Invoke-PkProcessDispatch -MaxConcurrent 1 -MaxQueueAhead 2 `
 Test-Assert ($pulledAtFirstRelease.Value -eq 2) ("with -GroupReleaseCheck, zero-job groups can't run ahead of MaxQueueAhead (pulled " + $pulledAtFirstRelease.Value + " before release)")
 Test-Assert ($dispatch.GroupResults.Count -eq 6) "all groups complete once released"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== H: process dispatch - abort ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'H' "process dispatch - abort") {
 Reset-Harness
 $feed = @{ Given = $false }
 $cleaned = @{ Count = 0 }
@@ -432,9 +592,10 @@ Test-Assert ($dispatch -is [System.Management.Automation.PSCustomObject]) "the d
 Test-Assert ($dispatch.GroupResults.Count -eq 1 -and $dispatch.GroupResults[0].Aborted) "the unfinished group is reported as aborted"
 Test-Assert ($sw.Elapsed.TotalSeconds -lt 15) ("the dispatcher returns promptly (" + [int]$sw.Elapsed.TotalSeconds + "s), not after 30s of ping")
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== I: dispatchers inside workers, sharing one process budget ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'I' "dispatchers inside workers, sharing one process budget") {
 Reset-Harness
 # Two "engines", each its own runspace running its own dispatcher, both
 # drawing on one shared SemaphoreSlim of 2.
@@ -480,9 +641,10 @@ $before = [PkState]::SourceCount
 $churnOut = Invoke-PkRunspaceJobs -WorkerScript $churn -JobParams (New-JobList -Jobs @(1..6 | ForEach-Object { @{ Id = $_ } })) -MaxParallel 6
 Test-Assert ($churnOut.CrashedCount -eq 0 -and [PkState]::SourceCount -eq $before) "cancellation sources can be registered and unregistered from 6 workers at once"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== J: Invoke-PkRun bracket ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'J' "Invoke-PkRun bracket") {
 Reset-Harness
 $inside = @{ RunActive = $false }
 $value = Invoke-PkRun -ScriptBlock { $inside.RunActive = [PkConsoleCtrl]::RunActive; return 42 }.GetNewClosure()
@@ -513,13 +675,7 @@ Test-Assert ($leaked -eq $false) "each run starts with a clean abort state"
 Write-Host ""
 
 # Every public function has Get-Help help: a synopsis, and a description for
-# each of its parameters. The same list is the Export-ModuleMember list at the
-# end of ParallelKit.ps1; keep the two in step.
-$publicFunctions = @('Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-ParallelKit', 'Register-PkCancellationSource',
-    'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',
-    'Get-PkAbortTriggerLabel', 'Invoke-PkRun', 'ConvertTo-PkArgumentString', 'Start-PkProcess', 'Stop-PkProcessTree',
-    'Wait-PkProcess', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout', 'Invoke-PkProcessDispatch', 'Invoke-PkProcessBatch',
-    'Invoke-PkRunspaceJobs', 'Test-PkWorkerSafety')
+# each of its parameters.
 $helpGaps = foreach ($fn in $publicFunctions) {
     $help = Get-Help -Name $fn -Full
     if ([string]::IsNullOrWhiteSpace([string]$help.Synopsis) -or ([string]$help.Synopsis).Trim().StartsWith($fn)) { $fn + ': no synopsis' }
@@ -532,9 +688,10 @@ $helpGaps = foreach ($fn in $publicFunctions) {
     }
 }
 Test-Assert (@($helpGaps).Count -eq 0) ("every public function has Get-Help help for itself and each parameter (missing: " + (@($helpGaps) -join ', ') + ")")
+}
 
 # ==============================================================================
-Write-Host "=== K: worker-safety check ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'K' "worker-safety check") {
 Reset-Harness
 function Get-HarnessUnsafeState { return $script:someState }
 function Get-HarnessUsesCmdlet  { return (Get-Date) }
@@ -597,9 +754,10 @@ $out = Invoke-PkRunspaceJobs -WorkerScript { param($FnText, $Id) $fn = [scriptbl
     -JobParams (New-JobList -Jobs @(@{ FnText = $mainThreadBlock.ToString(); Id = 4 })) -MaxParallel 1 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.CrashedCount -eq 0 -and $results.Count -eq 1 -and $results[0] -eq 8) "the pass-as-text workaround runs"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== L: message handler ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'L' "message handler") {
 Reset-Harness
 Write-PkMessage "main-thread message" -Level Warn
 Test-Assert ($script:messages.Count -eq 1 -and $script:messages[0].Level -eq 'Warn') "on the main thread, Write-PkMessage goes straight to the handler"
@@ -607,9 +765,10 @@ $closure = { Write-PkMessage "from a closure" }.GetNewClosure()
 & $closure
 Test-Assert ($script:messages.Count -eq 2) "the handler is still found when called from inside a .GetNewClosure()'d block"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== M: callbacks that output things ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'M' "callbacks that output things") {
 Reset-Harness
 # Every callback below emits stray output. None of it may reach a return value.
 $poll = @{ Count = 0 }
@@ -643,20 +802,11 @@ $leaked = Write-PkMessage "hello"
 Test-Assert ($null -eq $leaked) "a message handler's output doesn't leak out of Write-PkMessage"
 Set-PkMessageHandler -Handler { param($Message, $Level) $messageSink.Add(@{ Message = $Message; Level = $Level }) }.GetNewClosure()
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== N: careless job starters and retries ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'N' "careless job starters and retries") {
 Reset-Harness
-function Invoke-HarnessOneGroupDispatch {
-    # One group, $JobCount jobs, with the given starter/finalize.
-    param([scriptblock]$JobStarter, [scriptblock]$JobFinalize, [int]$JobCount = 1, [hashtable]$Done)
-    $feed = @{ Given = $false }
-    $count = $JobCount
-    return Invoke-PkProcessDispatch -MaxConcurrent 2 -AbortTimeoutSeconds 2 -JobStarter $JobStarter -JobFinalize $JobFinalize `
-        -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return @{ Name = 'one' } }.GetNewClosure() `
-        -JobBuilder { param($g) return @(1..$count | ForEach-Object { @{ FilePath = $cmdExe; Arguments = '/c exit 0' } }) }.GetNewClosure() `
-        -GroupCompleteCallback { param($group) $Done.Groups++ }.GetNewClosure()
-}
 
 # Fills in the job it was given but forgets to return it.
 $done = @{ Groups = 0; Jobs = 0 }
@@ -708,9 +858,10 @@ try { $bareResult = Complete-PkProcess -Job @{ Proc = $bare.Proc } } catch { $th
 Test-Assert (-not $threw -and $bareResult.ExitCode -eq 5 -and $null -eq $bareResult.Stdout) "Complete-PkProcess copes with a job that has no output-read tasks"
 $bare.Proc.Dispose()
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== O: aborts and the caller's own tokens ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'O' "aborts and the caller's own tokens") {
 Reset-Harness
 # A caller-supplied source is canceled by an abort, and left registered nowhere.
 $mine = [System.Threading.CancellationTokenSource]::new()
@@ -791,9 +942,10 @@ if ($quickEditBefore -eq 1) {
     $null = [PkConsoleQuickEdit]::SetEnabled($true)
 }
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== P: edge cases - delegate detection, self-setup, careless callbacks ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'P' "edge cases - delegate detection, self-setup, careless callbacks") {
 Reset-Harness
 
 # The safety check sees scriptblocks handed straight to .NET.
@@ -860,7 +1012,6 @@ Test-Assert ($null -eq $scanError) ("scanning a collection other threads are cha
 # kill-on-close job object, and leaves the thread pool alone. Needs a fresh
 # process.
 $probeScript = Join-Path $env:TEMP ("pk-probe-" + [guid]::NewGuid().ToString("N") + ".ps1")
-$kitPath = Join-Path $PSScriptRoot "ParallelKit.ps1"
 [System.IO.File]::WriteAllText($probeScript, @"
 `$w0 = 0; `$io0 = 0
 [System.Threading.ThreadPool]::GetMinThreads([ref]`$w0, [ref]`$io0)
@@ -1039,9 +1190,10 @@ $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ 
 Test-Assert ($results.Count -eq 1) ("a -JobCrashedHandler without a closure reaches the caller's `$results (count=" + $results.Count + ")")
 Reset-Harness
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== Q: edge cases - follow-up jobs, re-queued jobs, -JobParams shapes ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'Q' "edge cases - follow-up jobs, re-queued jobs, -JobParams shapes") {
 
 # The dispatcher counts what JobFinalize queued, not what it returns: a
 # return value claiming a requeue, with nothing queued, must not hang the group.
@@ -1116,9 +1268,10 @@ $w = 0; $io = 0
 Test-Assert ($w -eq $poolMinBefore) ("and with a shared budget of 150 (" + $w + ", was " + $poolMinBefore + ")")
 $bigBudget.Dispose()
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== R: edge cases - group identity, .Group, large batches ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'R' "edge cases - group identity, .Group, large batches") {
 
 # Two groups that compare equal keep separate job counts.
 Reset-Harness
@@ -1196,9 +1349,10 @@ $ratio = $big.Seconds / [Math]::Max($small, 0.001)
 Test-Assert ($big.Done -eq 20000) "a 20,000-job group runs to completion"
 Test-Assert ($ratio -lt 8 -and $big.Seconds -lt 45) ("and the dispatcher's own bookkeeping grows in step with the job count (" + [math]::Round($big.Seconds, 1) + "s for 20,000 jobs, " + [math]::Round($ratio, 1) + " times 5,000's " + [math]::Round($small, 2) + "s; linear is about 4)")
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== S: edge cases - abort timing, strict mode, stale types, sleep, -IgnoreAbort ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'S' "edge cases - abort timing, strict mode, stale types, sleep, -IgnoreAbort") {
 
 # Invoke-PkProcessWithTimeout stops promptly on an abort. The abort is
 # raised from another thread while the main thread is inside the wait.
@@ -1324,9 +1478,10 @@ Test-Assert ($groupsSeen.Count -eq 2 -and ($groupsSeen -contains 'mine') -and ($
 $f = Test-PkWorkerSafety -WorkerScript { param($Id) function Get-Inner { return $script:cache }; $script:top = 1; return (Get-Inner) }
 Test-Assert ($f.Count -eq 1 -and $f[0].Rule -eq 'ScriptVariable') "`$script: inside a function defined in the worker script is flagged (the worker's own top level still isn't)"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== T: edge cases - tokens in workers, batch result fields, aborted groups ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'T' "edge cases - tokens in workers, batch result fields, aborted groups") {
 Reset-Harness
 # A dispatcher inside a worker, given a token of the worker's own making,
 # must still stop on an abort - not run its processes to the end.
@@ -1482,9 +1637,10 @@ $d = Invoke-PkProcessDispatch -MaxConcurrent 1 `
 Test-Assert ($d.Aborted -and $called.Count -eq 1 -and $called.SawAbort) "an aborted group still gets its -GroupCompleteCallback, and Test-PkCancelRequested is true inside it"
 Reset-PkAbortState
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== U: pressing Ctrl+C again ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'U' "pressing Ctrl+C again") {
 # [PkConsoleCtrl]::OnInterrupt is what the native handler calls for each
 # Ctrl+C/Ctrl+Break press during a run, so calling it here is a key press
 # minus Windows. Real console events are covered separately.
@@ -1585,9 +1741,10 @@ Invoke-PkRun {
 Test-Assert ($parked.AfterDrain -eq $false -and [PkConsoleCtrl]::DrainComplete.IsSet) ("the handler thread is released when the run ends, not when the drain does (set after drain: " + $parked.AfterDrain + ")")
 Reset-PkAbortState
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== V: real console events (Ctrl+C, Ctrl+Break, window close) ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'V' "real console events (Ctrl+C, Ctrl+Break, window close)") {
 # Everything above fakes the abort flags. Here Windows itself calls the kit's
 # handler. Each scenario runs a child PowerShell in a console of its own (a
 # hidden window), and the events go to that console only: Ctrl+C/Ctrl+Break
@@ -1722,7 +1879,6 @@ function Get-HarnessLogTicks {
 }
 
 $hostExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-$kitPath = Join-Path $PSScriptRoot "ParallelKit.ps1"
 # Events: C = Ctrl+C, B = Ctrl+Break, X = window close. At = seconds after the
 # child logs "ready" (or "idle" when there's no run), or 'idle' = just after
 # the run has returned. An event after a Ctrl+C/Ctrl+Break also waits until
@@ -1890,9 +2046,10 @@ foreach ($s in $scenarios) {
     Remove-Item -LiteralPath $consoleDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== W: relative paths and the current location ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'W' "relative paths and the current location") {
 # Programs start in the caller's current location, which cd/Set-Location
 # change but the process's working directory doesn't follow.
 Reset-Harness
@@ -1971,9 +2128,10 @@ try {
     Remove-Item -LiteralPath $here, $gone -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== X: each worker job starts clean ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'X' "each worker job starts clean") {
 # Worker runspaces are reused from job to job. Each job should start in the
 # caller's location, without anything an earlier job left behind.
 Reset-Harness
@@ -2022,9 +2180,10 @@ try {
     Remove-Item -LiteralPath $workerDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== Y: output that's been dropped is freed during the run ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'Y' "output that's been dropped is freed during the run") {
 # 30 programs printing ~150 KB each. A caller who drops each output once it's
 # handled shouldn't have the kit keep it alive until the run ends. Weak
 # references show what a full GC can free while the last job is finishing.
@@ -2064,9 +2223,10 @@ $null = Invoke-PkProcessDispatch -MaxConcurrent 4 `
     }.GetNewClosure()
 Test-Assert ($dispatchSeen.Alive -ge 0 -and $dispatchSeen.Alive -le 15) ("dispatcher: a finished job's output can be freed before its group ends (" + $dispatchSeen.Alive + " of 29 still held)")
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== Z: the kit loads as an in-memory module ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'Z' "the kit loads as an in-memory module") {
 Reset-Harness
 # Only the public functions are visible, and they come from the module.
 $missingPublic = @($publicFunctions | Where-Object { -not (Get-Command -Name $_ -CommandType Function -ErrorAction SilentlyContinue) })
@@ -2149,9 +2309,10 @@ $modOut = ([string]$modRun.Stdout + [string]$modRun.Stderr).Trim() -replace '\s+
 Test-Assert ($modOut -match 'module private=105') ("a module's private function can be shared with workers (" + $modOut + ")")
 Test-Assert ($modOut -match 'kit modules=1') "loading the kit a second time leaves one ParallelKit module, not two"
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== AA: callbacks inside a worker, and drives made inside a function ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'AA' "callbacks inside a worker, and drives made inside a function") {
 # Inside a worker the kit's functions are plain copies, not a module, so only
 # their pk-prefixed names keep them out of a closure-less callback's way.
 Reset-Harness
@@ -2303,9 +2464,10 @@ if ($null -ne $softErrorsProp) { $softErrorIds = @($softErrorsProp.Value | ForEa
 Test-Assert (($softErrorIds -join ',') -eq '1,2') ("and lands in Errors with its job (" + ($softErrorIds -join ',') + ")")
 Reset-Harness
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== AB: a finished job's slot is refilled without waiting out a sleep ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'AB' "a finished job's slot is refilled without waiting out a sleep") {
 
 # Timing, so up to three tries: a busy machine can only make a run slower, and
 # polling can't get under its floor however idle the machine is.
@@ -2401,40 +2563,12 @@ $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ 
 Test-Assert ($workerWait.Count -eq 1 -and $workerWait[0] -eq 2) "a batch inside a worker waits and finishes (results: $($workerWait -join ','))"
 Reset-Harness
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== AC: the dispatcher's per-job time limit ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'AC' "the dispatcher's per-job time limit") {
 
-function Invoke-LimitGroup {
-    # One group of jobs through the dispatcher. Logs each finalized job.
-    param([hashtable[]]$Jobs, [hashtable]$Extra = @{})
-    $log = [System.Collections.Generic.List[object]]::new()
-    $feed = @{ Given = $false }
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $dispatchParams = @{
-        MaxConcurrent = 6; AbortTimeoutSeconds = 30
-        GroupProvider = { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure()
-        JobBuilder    = { param($g) return $Jobs }.GetNewClosure()
-        JobFinalize   = {
-            param($job, $q)
-            $done = $null
-            if ($job['Proc'] -is [System.Diagnostics.Process]) { $done = Complete-PkProcess -Job $job }
-            $exit = $null
-            if ($null -ne $done) { $exit = $done.ExitCode }
-            $log.Add([pscustomobject]@{ Name = $job['Name']; TimedOut = $job['TimedOut']; ExitCode = $exit; At = $sw.Elapsed.TotalSeconds })
-            if ($job['Retry'] -gt 0) { $job['Retry']--; $q.Enqueue($job) }
-        }.GetNewClosure()
-    }
-    foreach ($k in $Extra.Keys) { $dispatchParams[$k] = $Extra[$k] }
-    $result = $null
-    $problem = $null
-    try { $result = Invoke-PkProcessDispatch @dispatchParams } catch { $problem = [string]$_ }
-    return @{ Log = $log; Result = $result; Problem = $problem; Secs = $sw.Elapsed.TotalSeconds }
-}
 function Get-LimitEntry { param($Run, [string]$Name) return ,@($Run.Log | Where-Object { $_.Name -eq $Name }) }
-# The pings a test started, told apart by their -n count. Also used by section AG.
-function Get-LimitPing { param([int]$N) return @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -like ("*-n " + $N + " 127.0.0.1*") }) }
-function Get-LimitPingCount { param([int]$N) return @(Get-LimitPing $N).Count }
 
 # -TimeoutSeconds, and a job's own key overriding it in both directions.
 $limitRun = Invoke-LimitGroup -Extra @{ TimeoutSeconds = 2 } -Jobs @(
@@ -2565,10 +2699,11 @@ Test-Assert ($limitOut.CrashedCount -eq 0 -and $limitWorker.Count -eq 1 -and $li
 Test-Assert ($limitWorker.Count -eq 1 -and $limitWorker[0]['Seen'] -eq 99) "and a plain callback there reads the worker's `$TimeoutSeconds, not the dispatcher's"
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AD: repeated start failures are reported once, with a count ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AD' "repeated start failures are reported once, with a count") {
 
-function Get-StartMessageCount { param([string]$Like) return @($script:messages | Where-Object { $_.Message -like $Like }).Count }
 $missing = 'pk-no-such-program.exe'
 $missingCommands = @(1..5 | ForEach-Object { @{ FilePath = $missing; Arguments = "$_"; Tag = $_ } })
 
@@ -2663,8 +2798,10 @@ Test-Assert ($collapseOut.CrashedCount -eq 0 -and $collapseWorker.Count -eq 1 -a
 Test-Assert ((Get-StartMessageCount "*$missing*") -eq 2) ("and collapsed there (" + (Get-StartMessageCount "*$missing*") + " messages)")
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AE: a list in Arguments is quoted, one argument per element ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AE' "a list in Arguments is quoted, one argument per element") {
 
 $argvExe = Join-Path $env:TEMP ("pk-argv-" + [guid]::NewGuid().ToString("N") + ".exe")
 $argvSrc = [System.IO.Path]::ChangeExtension($argvExe, '.cs')
@@ -2865,8 +3002,10 @@ if ($compiled) {
 }
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AF: parameter handling: advanced functions, aliases, the safety switch ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AF' "parameter handling: advanced functions, aliases, the safety switch") {
 
 # Every public function is advanced, so a wrong or extra argument is an error
 # rather than silently ignored.
@@ -2921,25 +3060,22 @@ try { $out = Invoke-PkRunspaceJobs -WorkerScript $unsafeWorker -JobParams (New-J
 Test-Assert ($null -ne $out -and $out.CrashedCount -eq 0) "a splatted CheckWorkerSafety = `$false turns it off"
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AG: a stopped run leaves no programs running ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AG' "a stopped run leaves no programs running") {
 
 # PowerShell stopping a script (Ctrl+C outside Invoke-PkRun, a third press
 # inside it, the runspace engine force-stopping a worker) skips catch blocks
 # and runs only finally blocks. Each run below is stopped while its programs
 # are running; each uses its own ping count so it can be told apart.
-$stopKitPath = Join-Path $PSScriptRoot "ParallelKit.ps1"
-function Stop-StrayPings {
-    param([int]$N)
-    Get-LimitPing $N | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-}
 function Invoke-StoppedRun {
     # Runs $Script (given the kit's path, then $ArgumentList) in its own
     # [PowerShell], waits for $Expect pings of count $N, stops it, and
     # returns how many were running before and after the stop.
     param([scriptblock]$Script, [object[]]$ArgumentList = @(), [int]$N, [int]$Expect)
     $ps = [PowerShell]::Create()
-    $null = $ps.AddScript($Script).AddArgument($stopKitPath)
+    $null = $ps.AddScript($Script).AddArgument($kitPath)
     foreach ($a in $ArgumentList) { $null = $ps.AddArgument($a) }
     $null = $ps.BeginInvoke()
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -3144,8 +3280,10 @@ $null = Invoke-PkProcessDispatch -MaxConcurrent 1 `
 Test-Assert ($leakFin.Count -eq 1 -and $leakFin.Exited -eq $true -and $leakSeen.Count -gt 1) ("a -JobPollCompleted that leaks a value finalizes the job only once it has exited (finalized " + $leakFin.Count + "x, HasExited then: " + $leakFin.Exited + ", polled " + $leakSeen.Count + "x)")
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AH: 'continue' or 'break' in a callback stays in the callback ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AH' "'continue' or 'break' in a callback stays in the callback") {
 
 # PowerShell sends continue/break to the nearest loop on the call stack, which
 # for a callback is one of the kit's own. Each case runs in its own
@@ -3256,7 +3394,7 @@ $kwWarnings = @($kwMessages | Where-Object { $_ -like "*'continue' or 'break'*" 
 $kwSavedHandler = [PkState]::MessageHandler
 foreach ($kwName in $kwCases.Keys) {
     foreach ($kwKeyword in 'continue', 'break') {
-        $kwScript = ". '" + $stopKitPath + "'`r`n" + $kwPrelude + "`r`n" + $kwCases[$kwName].Replace('KEYWORD', $kwKeyword) + "`r`n" + $kwEpilogue
+        $kwScript = ". '" + $kitPath + "'`r`n" + $kwPrelude + "`r`n" + $kwCases[$kwName].Replace('KEYWORD', $kwKeyword) + "`r`n" + $kwEpilogue
         $ps = [PowerShell]::Create()
         $null = $ps.AddScript($kwScript)
         $async = $ps.BeginInvoke()
@@ -3313,8 +3451,10 @@ Stop-StrayPings 35
 Test-Assert ($kwLabeled -eq 'unset' -and $kwLeft -eq 0) ("a labeled break out of a callback leaves the call and kills its programs (" + $kwLeft + " left)")
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AI: a worker's non-terminating errors are recorded with their job ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AI' "a worker's non-terminating errors are recorded with their job") {
 
 Reset-Harness
 $errOut = [System.Collections.Generic.List[object]]::new()
@@ -3352,8 +3492,10 @@ $errProp = $errEmpty.PSObject.Properties['Errors']
 Test-Assert ($null -ne $errProp -and @($errProp.Value).Count -eq 0) "an empty run has an empty Errors list"
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AJ: a tree kill counts a program it killed, even if taskkill reports failure ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AJ' "a tree kill counts a program it killed, even if taskkill reports failure") {
 
 # taskkill /T exits non-zero when any process in the tree couldn't be killed,
 # even though the program itself was. A child that refuses PROCESS_TERMINATE
@@ -3361,42 +3503,7 @@ Write-Host "=== AJ: a tree kill counts a program it killed, even if taskkill rep
 # ends it when this process exits, and it's a short ping anyway. An elevated
 # taskkill may ignore the DACL; then the child dies too, and the check below
 # still holds but doesn't exercise the failure path (the message says so).
-if (-not ([System.Management.Automation.PSTypeName]'PkHarnessProcSec').Type) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Principal;
-public static class PkHarnessProcSec {
-    [DllImport("advapi32.dll")]
-    static extern uint SetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, IntPtr owner, IntPtr group, byte[] dacl, IntPtr sacl);
-    // Everyone: everything but PROCESS_TERMINATE. Returns the Win32 error, 0 = done.
-    public static uint DenyTerminate(IntPtr handle) {
-        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
-        var dacl = new RawAcl(2, 2);
-        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, 0x1FFFFE, everyone, false, null));
-        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessDenied, 0x0001, everyone, false, null));
-        byte[] bytes = new byte[dacl.BinaryLength];
-        dacl.GetBinaryForm(bytes, 0);
-        return SetSecurityInfo(handle, 6 /* SE_KERNEL_OBJECT */, 4 /* DACL_SECURITY_INFORMATION */, IntPtr.Zero, IntPtr.Zero, bytes, IntPtr.Zero);
-    }
-}
-'@
-}
-function Protect-HarnessPingChild {
-    # Waits for the ping that $Parent started and makes it refuse to be
-    # terminated. Returns its Process, or $null if it couldn't.
-    param([System.Diagnostics.Process]$Parent)
-    $child = $null
-    for ($i = 0; $i -lt 50 -and $null -eq $child; $i++) {
-        Start-Sleep -Milliseconds 100
-        $child = Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $Parent.Id + " AND Name = 'PING.EXE'")
-    }
-    if ($null -eq $child) { return $null }
-    $childProc = [System.Diagnostics.Process]::GetProcessById([int]$child.ProcessId)
-    if ([PkHarnessProcSec]::DenyTerminate($childProc.Handle) -ne 0) { return $null }
-    return $childProc
-}
+# The protecting is done by Protect-HarnessPingChild, at the top of the file.
 
 Reset-Harness
 # Without a tree job, so the kill goes to taskkill. Section BF has the same
@@ -3427,8 +3534,10 @@ $null = Invoke-PkProcessDispatch -MaxConcurrent 1 -TimeoutSeconds 1 `
 Test-Assert ($tkLog.Count -eq 1 -and $tkLog[0].Protected -and $tkLog[0].TimedOut -eq $true) ("a job killed for its time limit has TimedOut = `$true even when part of its tree survives (" + (@($tkLog | ForEach-Object { 'TimedOut=' + $_.TimedOut + ', child protected=' + $_.Protected }) -join '; ') + ")")
 Reset-Harness
 Write-Host ""
+}
 
-Write-Host "=== AK: 3.0 parameter changes ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AK' "3.0 parameter changes") {
 
 # Complete-PkProcess -Dispose is a switch, and only -Job binds by position, so
 # -Dispose $true is an error instead of a 1 ms -StreamTimeoutMs.
@@ -3478,9 +3587,10 @@ foreach ($apiName in 'PollCallback', 'AbortPollCallback') {
 Test-Assert ((Get-Command Invoke-PkProcessDispatch).Parameters['PollCallback'].Aliases -contains 'AbortPollCallback') "-AbortPollCallback is an alias of -PollCallback"
 Reset-Harness
 Write-Host ""
+}
 
 # ==============================================================================
-Write-Host "=== AL: a job is marked done before its shared slot is released ===" -ForegroundColor Cyan
+if (Test-HarnessSection 'AL' "a job is marked done before its shared slot is released") {
 # Released first, a stop landing before the mark has the teardown release the
 # slot again, leaving a shared budget one above its limit. The window is one
 # statement wide, too narrow to hit from a test, so this reads the dispatcher's
@@ -3501,33 +3611,16 @@ foreach ($slotCall in $slotReleases) {
 }
 Test-Assert ($slotReleases.Count -gt 0 -and $slotMarkedFirst -eq $slotReleases.Count) ("every shared-slot release comes after its job is marked done (" + $slotMarkedFirst + " of " + $slotReleases.Count + ")")
 Write-Host ""
+}
 
-Write-Host "=== AM: a program is in the Job Object from its first instruction ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AM' "a program is in the Job Object from its first instruction") {
 # Start-PkProcess has Windows create the program inside the kit's Job Object,
 # so a child it starts at once (cmd /c tool.exe) is in the job too. The race
 # this closes can't be forced, so these check the mechanism: .NET's start lock
 # is found (without it the kit falls back to Process.Start), grandchildren are
 # in the job, output isn't held open by a plain Process.Start elsewhere, and
 # the fallback still works.
-if (-not ([System.Management.Automation.PSTypeName]'PkHarnessJobProbe').Type) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class PkHarnessJobProbe {
-    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
-    // null when the process can't be opened (already gone).
-    public static object InJob(int pid, IntPtr job) {
-        IntPtr h = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
-        if (h == IntPtr.Zero) { return null; }
-        try { bool r; if (!IsProcessInJob(h, job, out r)) { return null; } return r; }
-        finally { CloseHandle(h); }
-    }
-}
-'@
-}
-$jobHandle = [PkChildProcessJob].GetField('_job', [System.Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
 $lockKind = [PkChildProcessJob]::StartLockKind
 Test-Assert ($lockKind -match '^(Monitor|Lock):s_[Cc]reateProcessLock$') ("the kit holds .NET's process-start lock on this runtime (" + $lockKind + "); if not, a new .NET changed it and the kit is back to Process.Start")
 
@@ -3597,8 +3690,10 @@ try {
     Test-Assert ($r.ExitCode -eq 5 -and $r.Stdout.Trim() -eq 'fb' -and $jobFbInJob -ne $false) "without the start lock, Start-PkProcess falls back to Process.Start and still assigns the job"
 } finally { [PkChildProcessJob]::TestUseProcessStart = $false }
 Write-Host ""
+}
 
-Write-Host "=== AN: static checks on the kit's own code ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AN' "static checks on the kit's own code") {
 # Rules that are easy to break in one place without any other test noticing:
 # the dispatcher's copied blocks drifting apart, a user callback called
 # without the continue/break guard, an empty catch with no reason. Each check
@@ -3814,12 +3909,12 @@ Test-Assert ($anFound.Count -eq 4) ("callbacks called through an index, a proper
 $anFound = (Get-HarnessSilentCatches -Source ($anSource + "`r`nfunction Get-PkBroken { try { 1 } catch { } }`r`nfunction Get-PkBroken2 {`r`n    try { 1 } catch {`r`n`r`n    }`r`n}`r`n")).Problems
 Test-Assert ($anFound.Count -eq 2 -and $anFound[0] -match 'Get-PkBroken' -and $anFound[1] -match 'try \{ 1 \} catch \{$') ("an empty catch with no reason is caught, on one line or several (" + ($anFound -join '; ') + ")")
 Write-Host ""
+}
 
-Write-Host "=== AO: output held open by a leftover child sets StreamTimedOut ===" -ForegroundColor Cyan
-# cmd exits at once, but the ping it starts with `start /b` keeps the output
-# pipe open about 3 s longer.
+# ==============================================================================
+if (Test-HarnessSection 'AO' "output held open by a leftover child sets StreamTimedOut") {
+# $heldArgs: cmd exits at once, but a ping it starts keeps the output open.
 Reset-Harness
-$heldArgs = '/d /c echo before& start /b ping -n 4 127.0.0.1 >nul& echo after'
 $s = Start-PkProcess -FilePath $cmdExe -Arguments $heldArgs
 $null = $s['Proc'].WaitForExit(10000)
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -3831,8 +3926,10 @@ $r = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $heldArgs -StreamT
 $sw.Stop()
 Test-Assert ($r.StreamTimedOut -and $r.ExitCode -eq 0 -and $null -eq $r.StreamError -and $sw.Elapsed.TotalSeconds -lt 3) ("so does Invoke-PkProcessWithTimeout -StreamTimeoutMs (" + [math]::Round($sw.Elapsed.TotalSeconds, 1) + "s, StreamTimedOut=" + $r.StreamTimedOut + ")")
 Write-Host ""
+}
 
-Write-Host "=== AP: repeated runs don't leak handles, threads or runspaces ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AP' "repeated runs don't leak handles, threads or runspaces") {
 # Counted after a warm-up: the first runs grow the thread pool and JIT
 # caches (on 5.1, handles climb about 100 over the first 20 runspace runs,
 # then hold). After that the handle count still jumps by a few hundred and
@@ -3893,8 +3990,10 @@ foreach ($growthName in $growthCases.Keys) {
     }
 }
 Write-Host ""
+}
 
-Write-Host "=== AQ: killing PowerShell outright leaves no programs running ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AQ' "killing PowerShell outright leaves no programs running") {
 # The README's "no orphans": PowerShell killed with Stop-Process -Force runs
 # no cleanup at all, so only the kit's Job Object can end its programs. A
 # child PowerShell starts 3 `cmd /c ping` jobs and is killed; none of the
@@ -3955,8 +4054,10 @@ try {
     try { [System.IO.File]::Delete($killScript) } catch { }   # temp file only; best effort
 }
 Write-Host ""
+}
 
-Write-Host "=== AR: both start paths give the same results ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AR' "both start paths give the same results") {
 # Creating a program inside the Job Object re-does what Process.Start does
 # (command line, environment, working folder, output encoding, exit code),
 # and Process.Start is the fallback when that can't be used. One table, run
@@ -4016,8 +4117,10 @@ if ($compiled) {
     try { [System.IO.File]::Delete($parityExe) } catch { }   # temp file only; best effort
 }
 Write-Host ""
+}
 
-Write-Host "=== AS: a callback that throws while programs run ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AS' "a callback that throws while programs run") {
 # The exception comes out of the call, every program is killed, and a shared
 # budget gets every slot back. Each case throws once a long ping is running;
 # its count (-n 53) marks it for the check afterwards. Groups: 'long' first
@@ -4117,8 +4220,10 @@ foreach ($rsName in 'ResultHandler', 'PollCallback', 'NextJobProvider') {
     Test-Assert ($rsError -like ('*pk-test: ' + $rsName + '*') -and $st.Running -eq 2 -and $rsLeft -le 0 -and $sw.Elapsed.TotalSeconds -lt 8) ("runspace jobs: -" + $rsName + " throwing while 2 workers run stops the run: the exception comes out and the workers' runspaces close (error: " + $rsError + ", workers running at the throw: " + $st.Running + ", runspaces left: " + $rsLeft + ", " + [math]::Round($sw.Elapsed.TotalSeconds, 1) + "s)")
 }
 Write-Host ""
+}
 
-Write-Host "=== AT: a stray value next to a callback's answer ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AT' "a stray value next to a callback's answer") {
 # A value a callback lets out before its answer (an ArrayList.Add index, say)
 # reaches the kit together with the answer, as one array. Each callback below
 # leaks one; the kit must still read the answer it meant.
@@ -4181,8 +4286,10 @@ foreach ($njCase in 'two jobs', 'job then null') {
     Test-Assert (($njRan -join ',') -eq $njExpected -and $nj.Calls -eq (2 - [int]($njCase -eq 'job then null')) -and $njWarned -eq 1) ("-NextJobProvider, " + $njCase + ": only the last value counts, the other is warned about (ran: [" + ($njRan -join ',') + "], calls: " + $nj.Calls + ", warnings: " + $njWarned + ")")
 }
 Write-Host ""
+}
 
-Write-Host "=== AU: time limits that can't work are refused up front ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AU' "time limits that can't work are refused up front") {
 # NaN and +Infinity for -TimeoutSeconds acted as no limit; a negative wait
 # either waited until the program (or the leftover child holding its output)
 # ended, defeating the parameter, or failed later with .NET's own message.
@@ -4231,8 +4338,10 @@ try {
 } catch { $tlZero = $_.ToString() }
 Test-Assert ($null -eq $tlZero) ("0 is still accepted for -TimeoutMs, -StreamTimeoutMs, -AbortTimeoutSeconds, -DrainTimeoutSeconds and -TimeoutSeconds (error: " + $tlZero + ")")
 Write-Host ""
+}
 
-Write-Host "=== AV: the tree kill with many programs, or a taskkill that hangs ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AV' "the tree kill with many programs, or a taskkill that hangs") {
 # One taskkill command line for every program hit Windows' 32,767-character
 # limit at roughly 2,500-3,000 programs, so taskkill couldn't start and only
 # the programs themselves were killed, not their children. And a taskkill
@@ -4334,8 +4443,10 @@ foreach ($id in $tkLeft) { Stop-Process -Id $id -Force -ErrorAction SilentlyCont
 foreach ($s in $tkStarted) { $null = Complete-PkProcess $s -Dispose }
 Test-Assert ($tkKilled -and $tkPings.Count -eq 3 -and $tkLeft.Count -eq 0) ("with one PID per taskkill call, every program's children are still killed (" + $tkPings.Count + " children seen, " + $tkLeft.Count + " left running)")
 Write-Host ""
+}
 
-Write-Host "=== AW: when a program can't be created in the Job Object ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AW' "when a program can't be created in the Job Object") {
 # A start whose setup fails (pipes, the attribute list, the job attribute)
 # falls back to Process.Start and the Job Object just after, with a warning
 # shown once, since that costs the cleanup of a child the program starts
@@ -4384,8 +4495,10 @@ if ($null -ne $ip -and $null -ne $ip.PSObject.Properties['Version']) { $ipVersio
 Test-Assert ($ipHeader -ne '' -and $ipVersion -eq $ipHeader) ("Initialize-ParallelKit's Version matches the header's Version line (" + $ipVersion + " vs " + $ipHeader + ")")
 Test-Assert ($ipMode -eq 'CreatedInJob' -and $ipAdded -eq 'AddedToJob') ("and its StartMode says how programs start: CreatedInJob normally, AddedToJob without the start lock (" + $ipMode + ", " + $ipAdded + ", error: " + $ipError + ")")
 Write-Host ""
+}
 
-Write-Host "=== AX: output held open by a leftover child is cut short, not lost ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AX' "output held open by a leftover child is cut short, not lost") {
 # The test program writes "out" and "err", then leaves a copy of itself
 # holding one of the two open for 3 s, writing nothing. The copy is started
 # with a handle list, so it inherits only that pipe: cmd's `start /b`, and
@@ -4473,8 +4586,10 @@ if ($compiled) {
     }
 }
 Write-Host ""
+}
 
-Write-Host "=== AY: Duration: how long each program ran ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AY' "Duration: how long each program ran") {
 # From the program's start to its exit or kill: not the time it waited for a
 # slot, nor the time spent waiting for its output afterwards. The bounds are
 # loose: a busy machine is slow to start programs.
@@ -4518,8 +4633,10 @@ $byN = @{}; foreach ($r in $b.Results) { $byN[[int]$r.Command['N']] = $r }
 $dStopped = Get-HarnessDuration $byN[2]; $dWaiting = Get-HarnessDuration $byN[3]; $dFailed = Get-HarnessDuration $byN[0]
 Test-Assert ($byN.Count -eq 4 -and $byN[2].Aborted -and $dStopped -is [double] -and $dStopped -gt 0 -and $dStopped -le 5 -and $byN[3].Aborted -and $null -eq $dWaiting -and $null -eq $dFailed) ("an abort: the force-stopped program has the time it ran, one never started and one that couldn't start have `$null (" + $dStopped + ", " + $dWaiting + ", " + $dFailed + ")")
 Write-Host ""
+}
 
-Write-Host "=== AZ: programs left holding their output don't hold up a new program's ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'AZ' "programs left holding their output don't hold up a new program's") {
 # Each holder is a ping, started by a cmd that exits at once, holding stdout
 # and stderr: two blocked reads. Enough of them to take more threads than the
 # pool's minimum. With the reads on pool threads, the new program's reads
@@ -4576,8 +4693,10 @@ try {
     [System.IO.File]::Delete($azScript)
 }
 Write-Host ""
+}
 
-Write-Host "=== BA: after a stream timeout, the read drains without keeping the text ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BA' "after a stream timeout, the read drains without keeping the text") {
 # The read of a held stream goes on to its end, but nobody can get what it
 # reads after the result was handed over, so it isn't kept. The reader is
 # closed at the end of every stream, rather than at the next garbage
@@ -4641,20 +4760,15 @@ $null = [System.Threading.Tasks.Task]::WaitAll(@($s['StdoutTask'], $s['StderrTas
 $r = Complete-PkProcess @{ Proc = $s['Proc']; StdoutTask = $baFailed.Task; StderrTask = $s['StderrTask'] } -StreamTimeoutMs 300 -Dispose
 Test-Assert (-not $r.StreamTimedOut -and $r.StreamError -eq 'Test: the read failed.' -and $null -eq $r.Stdout) ("a failed read next to one that ended gives the read's own reason (StreamError '" + $r.StreamError + "')")
 Write-Host ""
+}
 
-Write-Host "=== BB: a job waiting for its output doesn't hold up the others ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BB' "a job waiting for its output doesn't hold up the others") {
 # Each held command's cmd exits at once and leaves a ping holding its output
 # for a few seconds, so its output ends well inside the stream timeout. The
 # wait for it used to run inside -JobFinalize, on the dispatch loop's own
-# thread: no other job was polled, started, timed or stopped meanwhile. The
-# pings carry -w 4321 so this section can find and kill its own.
+# thread: no other job was polled, started, timed or stopped meanwhile.
 Reset-Harness
-function Stop-HarnessTaggedPings {
-    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w 4321 %'")) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-}
-function New-HarnessHeldCommand([int]$Seconds, $Key) {
-    return @{ FilePath = $cmdExe; Arguments = ('/d /c echo held& start /b ping -n ' + ($Seconds + 1) + ' -w 4321 127.0.0.1 >nul'); Key = $Key }
-}
 try {
     # Two slots: one job waits about 6 s for its output while four 1 s
     # programs go through the other slot, finishing by about 4 s.
@@ -4713,8 +4827,10 @@ try {
     Reset-PkAbortState
 }
 Write-Host ""
+}
 
-Write-Host "=== BC: up-front checks: mandatory worker parameters, a code page as a string ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BC' "up-front checks: mandatory worker parameters, a code page as a string") {
 Reset-Harness
 # A job that leaves out a mandatory parameter is refused before anything
 # starts, like a key the worker doesn't declare. It used to run, fail in
@@ -4756,8 +4872,10 @@ $bcOk = $null
 try { $bcOk = (Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/d /c echo ok' -OutputEncoding '65001').Stdout } catch { $bcOk = [string]$_ }
 Test-Assert ($bcOk -match '^ok') ("a program runs with -OutputEncoding '65001' ('" + ([string]$bcOk).Trim() + "')")
 Write-Host ""
+}
 
-Write-Host "=== BD: -StreamTimeoutMs on the batch and the dispatcher ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BD' "-StreamTimeoutMs on the batch and the dispatcher") {
 # The wait for held output was fixed at 15 s in both, and since the wait
 # moved into the dispatcher's default poll, a shorter -StreamTimeoutMs passed
 # to Complete-PkProcess in -JobFinalize no longer shortened it. Each held
@@ -4856,8 +4974,10 @@ try {
     Stop-HarnessTaggedPings
 }
 Write-Host ""
+}
 
-Write-Host "=== BE: -MaxOutputChars keeps the start and the end of long output ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BE' "-MaxOutputChars keeps the start and the end of long output") {
 # Past the cap, each stream keeps its first half and its last half, and
 # StdoutDroppedChars / StderrDroppedChars count the rest. 'echo' of 20
 # characters gives 22 with its CRLF.
@@ -4974,8 +5094,10 @@ foreach ($beWhich in 'Start-PkProcess', 'Invoke-PkProcessWithTimeout', 'Invoke-P
 }
 Test-Assert (@($beErrors | Where-Object { $_ -ne 'ok' }).Count -eq 0 -and $beStarted.Count -eq 0) ("-MaxOutputChars -1 is refused by all four before anything starts (" + ($beErrors -join ' | ') + ")")
 Write-Host ""
+}
 
-Write-Host "=== BF: a kill reaches a child whose parent already exited ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BF' "a kill reaches a child whose parent already exited") {
 # The program pings for a second, runs an inner cmd that starts a ping
 # (-w 4325) and exits at once, leaving that ping orphaned, then pings
 # (-w 4326) itself. taskkill /T finds a tree through parent PIDs, so it
@@ -5062,8 +5184,10 @@ try {
     Reset-PkAbortState
 }
 Write-Host ""
+}
 
-Write-Host "=== BG: a missing Job Object, a refused program or a missing start lock is reported ===" -ForegroundColor Cyan
+# ==============================================================================
+if (Test-HarnessSection 'BG' "a missing Job Object, a refused program or a missing start lock is reported") {
 # Each costs the cleanup of programs left running if PowerShell is killed,
 # so each warns, once a session, whichever path set things up.
 Reset-Harness
@@ -5123,6 +5247,91 @@ Test-Assert ($bgMode -eq 'AddedToJob' -and $bgLock.Count -eq 1 -and $bgLock[0].M
 [PkChildProcessJob]::TestResetFallbackWarning()
 Reset-Harness
 Write-Host ""
+}
+
+# ==============================================================================
+if (Test-HarnessSection 'BH' "each section runs on its own, and -Section picks them") {
+# -Section only works while no section needs what another one defines. So:
+# every variable, function and test type a section uses is its own, section
+# A's (which always runs) or the top of the file's.
+function Get-HarnessSectionLeaks([string]$Source) {
+    # "AY uses $heldArgs" for each one that only another section defines.
+    # Reads names only: whether a section sets a variable before it reads it,
+    # or leans on state another left in the kit, only running it alone shows.
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$parseErrors)
+    $bare = { param($Variable) '$' + ($Variable.VariablePath.UserPath -replace '^(script|global|local):', '') }
+    $defines = @{}; $uses = [ordered]@{}
+    foreach ($statement in $ast.EndBlock.Statements) {
+        # What isn't in a section counts as A.
+        $id = 'A'
+        if ($statement -is [System.Management.Automation.Language.IfStatementAst] -and $statement.Clauses[0].Item1.Extent.Text -match "^Test-HarnessSection '([A-Z]+)'") { $id = $Matches[1] }
+        if (-not $defines.ContainsKey($id)) {
+            $defines[$id] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $uses[$id] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        }
+        foreach ($node in $statement.FindAll({ $true }, $true)) {
+            switch ($node.GetType().Name) {
+                'AssignmentStatementAst' {
+                    # $x = 1, [int]$x = 1 and $x, $y = 1, 2; not $x.Key = 1.
+                    $targets = @($node.Left)
+                    if ($node.Left -is [System.Management.Automation.Language.ArrayLiteralAst]) { $targets = @($node.Left.Elements) }
+                    foreach ($target in $targets) {
+                        while ($target -is [System.Management.Automation.Language.ConvertExpressionAst]) { $target = $target.Child }
+                        if ($target -is [System.Management.Automation.Language.VariableExpressionAst]) { $null = $defines[$id].Add((& $bare $target)) }
+                    }
+                }
+                'ForEachStatementAst'    { $null = $defines[$id].Add((& $bare $node.Variable)) }
+                'ParameterAst'           { $null = $defines[$id].Add((& $bare $node.Name)) }
+                'FunctionDefinitionAst'  { $null = $defines[$id].Add(($node.Name -replace '^(global|script):', '')) }
+                'VariableExpressionAst'  { $null = $uses[$id].Add((& $bare $node)) }
+                'CommandAst'             { if ($node.GetCommandName()) { $null = $uses[$id].Add($node.GetCommandName()) } }
+                'TypeExpressionAst'      { $null = $uses[$id].Add('[' + $node.TypeName.FullName + ']') }
+            }
+        }
+        foreach ($m in [regex]::Matches($statement.Extent.Text, '\bclass (Pk\w+)')) { $null = $defines[$id].Add('[' + $m.Groups[1].Value + ']') }
+    }
+    # The kit's own types, which a test's stand-in script may define too.
+    foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($kitPath), '\bclass (Pk\w+)')) { $null = $defines['A'].Add('[' + $m.Groups[1].Value + ']') }
+    $elsewhere = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in $defines.Keys) { $elsewhere.UnionWith($defines[$id]) }
+    foreach ($id in $uses.Keys) {
+        foreach ($name in $uses[$id]) {
+            if ($name -eq '$null' -or -not $elsewhere.Contains($name) -or $defines[$id].Contains($name) -or $defines['A'].Contains($name)) { continue }
+            $id + ' uses ' + $name
+        }
+    }
+}
+$bhSource = [System.IO.File]::ReadAllText($PSCommandPath)
+$bhLeaks = @(Get-HarnessSectionLeaks $bhSource)
+Test-Assert ($bhLeaks.Count -eq 0) ("no section uses another section's variables, functions or types (" + ($bhLeaks -join '; ') + ")")
+Test-Assert (@($allSections | Select-Object -Unique).Count -eq $allSections.Count -and $allSections[0] -eq 'A' -and $allSections -contains 'BH') ("every section has a name of its own (" + $allSections.Count + " sections)")
+# The check still sees each kind: an edited copy with one of each. (SECTION,
+# so the copy's headings aren't read as this file's own.)
+$bhFound = @(Get-HarnessSectionLeaks ($bhSource + @'
+
+if (SECTION 'ZY' "defines") {
+$bhOnlyZy = 1
+function Get-BhOnlyZy { return 1 }
+$bhOnlyZyType = 'public class PkBhOnlyZy { }'
+}
+if (SECTION 'ZZ' "uses") {
+$bhOwn = $bhOnlyZy
+$bhOwn = Get-BhOnlyZy
+$bhOwn = [PkBhOnlyZy]
+}
+'@.Replace('SECTION', 'Test-HarnessSection'))) -join '; '
+Test-Assert ($bhFound -eq 'ZZ uses $bhOnlyZy; ZZ uses Get-BhOnlyZy; ZZ uses [PkBhOnlyZy]') ("the check catches a variable, a function and a type (" + $bhFound + ")")
+
+# -Section itself, in a fresh PowerShell: the named sections and A, nothing
+# else, and a last line that can't be taken for a full pass.
+$bhRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Section l,F') -TimeoutMs 120000
+$bhRan = @([regex]::Matches([string]$bhRun.Stdout, '(?m)^=== ([A-Z]+):') | ForEach-Object { $_.Groups[1].Value }) -join ','
+Test-Assert ($bhRun.ExitCode -eq 0 -and $bhRan -eq 'A,F,L' -and $bhRun.Stdout -like '*SECTIONS PASSED, NOT A FULL RUN*A, L, F:*' -and $bhRun.Stdout -notlike '*ALL PASSED*') ("-Section l,F runs A, F and L, and says it isn't a full run (ran " + $bhRan + ", exit " + $bhRun.ExitCode + ")")
+$bhRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Section F,ZQ') -TimeoutMs 120000
+Test-Assert ($bhRun.ExitCode -eq 1 -and $bhRun.Stdout -like '*No such section: ZQ.*' -and $bhRun.Stdout -notlike '*===*') ("a section that doesn't exist is refused before anything runs (exit " + $bhRun.ExitCode + ")")
+Write-Host ""
+}
 
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
@@ -5130,7 +5339,10 @@ Reset-PkAbortState
 Write-Host "==============================================="
 $skipText = ""
 if ($script:skipCount -gt 0) { $skipText = ", " + $script:skipCount + " skipped" }
-if ($script:failCount -eq 0) {
+if ($script:failCount -eq 0 -and $script:onlySections.Count -gt 0) {
+    # Not "ALL PASSED": a filtered run mustn't read as a full one.
+    Write-Host ("SECTIONS PASSED, NOT A FULL RUN  (" + ((@('A') + $script:onlySections | Select-Object -Unique) -join ', ') + ": " + $script:passCount + " assertions" + $skipText + ")") -ForegroundColor Yellow
+} elseif ($script:failCount -eq 0) {
     Write-Host ("ALL PASSED  (" + $script:passCount + " assertions" + $skipText + ")") -ForegroundColor Green
 } else {
     Write-Host ($script:failCount.ToString() + " FAILED, " + $script:passCount + " passed" + $skipText) -ForegroundColor Red
