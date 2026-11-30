@@ -1941,10 +1941,12 @@ function Split-PkTaskkillArguments {
 function Stop-PkJobProcesses {
     # The dispatcher's force-stop: every running job's tree in one
     # Stop-PkProcessTree call. A custom starter's .Proc may not be a Process;
-    # those are skipped.
+    # those are skipped. Stop-PkProcessTree passes over a program that has
+    # exited; with -KillTreeOnExit, what that left running goes as well.
     param([System.Collections.Generic.List[hashtable]]$Jobs)
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
+    foreach ($job in $Jobs) { if ($job['KillTree']) { try { Stop-PkExitedJobTree -Job $job } catch { } } }  # best effort, as above
 }
 
 function Get-PkJobTimeLimit {
@@ -1978,8 +1980,8 @@ function Get-PkJobMaxOutputChars {
 }
 
 function Get-PkJobSwitch {
-    # A job's own $true/$false key (InheritStdin), else the default: the
-    # engine's switch of the same name. Throws on anything else, as
+    # A job's own $true/$false key (InheritStdin, KillTreeOnExit), else the
+    # default: the engine's switch of the same name. Throws on anything else, as
     # Get-PkJobTimeLimit does for TimeoutSeconds. Text is taken ('True', as a
     # CSV gives it), but not a number.
     param([hashtable]$Job, [string]$Key, [bool]$Default = $false)
@@ -2008,6 +2010,18 @@ function Stop-PkTimedOutJob {
     } elseif (-not $proc.HasExited) {
         Write-PkMessage ("ProcessDispatch: a job passed its time limit, but its program (process " + $proc.Id + ") couldn't be stopped. It holds its slot until it exits.") -Level Warn
     }
+}
+
+function Stop-PkExitedJobTree {
+    # -KillTreeOnExit: once a job's program has exited, kills what it left
+    # running, through its tree job. Does nothing while it runs, or without a
+    # tree job (a .Proc that isn't a Process, or a program Windows wouldn't
+    # give one). One try only: the dispatcher's poll runs this every pass.
+    param([hashtable]$Job)
+    $proc = $Job['Proc']
+    if ($proc -isnot [System.Diagnostics.Process] -or $proc.HasExited -ne $true) { return }
+    $Job['KillTree'] = $false
+    $null = [PkChildProcessJob]::KillTree($proc)
 }
 
 function Wait-PkProcess {
@@ -2149,6 +2163,10 @@ function Complete-PkProcess {
     # A custom starter's job may have no read tasks, and a read can fail.
     # Neither throws: this runs inside JobFinalize, where a throw stops the
     # whole dispatcher.
+    # KillTree: -KillTreeOnExit, set by Invoke-PkProcessWithTimeout and the
+    # dispatcher. The dispatcher's default poll has done this already. Before
+    # the output wait, since it's what the leftovers hold up.
+    if ($Job['KillTree']) { Stop-PkExitedJobTree -Job $Job }
     $tasks = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
     if ($null -ne $Job['StdoutTask']) { $tasks.Add($Job['StdoutTask']) }
     if ($null -ne $Job['StderrTask']) { $tasks.Add($Job['StderrTask']) }
@@ -2233,6 +2251,10 @@ function Invoke-PkProcessWithTimeout {
     # .PARAMETER InheritStdin
     # Give the program PowerShell's own stdin, as for Start-PkProcess. Without
     # it, the program's input is empty.
+    # .PARAMETER KillTreeOnExit
+    # When the program exits, kill whatever it started that's still running, so
+    # nothing it left behind holds its output open. Only for a program Windows
+    # gave a Job Object of its own, the normal case.
     # .PARAMETER IgnoreAbort
     # Keep going during an abort, for a cleanup or restore step that has to run
     # because of it.
@@ -2252,6 +2274,7 @@ function Invoke-PkProcessWithTimeout {
         $OutputEncoding = $null,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin,
+        [switch]$KillTreeOnExit,
         [switch]$IgnoreAbort
     )
     # Checked before starting anything: 0 or less would kill the program at once.
@@ -2262,6 +2285,7 @@ function Invoke-PkProcessWithTimeout {
     # same check: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Invoke-PkProcessWithTimeout: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
     $job = Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState
+    $job['KillTree'] = $KillTreeOnExit.IsPresent
     try {
         # Short slices, so an abort or cancel is noticed within a moment.
         $waited  = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2287,6 +2311,8 @@ function Invoke-PkProcessWithTimeout {
         # (that skips catch blocks, not finally ones): kill it before the
         # process object goes. Best effort, as above.
         try { if (-not $job['Proc'].HasExited) { $null = Stop-PkProcessTree -Process $job['Proc'] } } catch { }
+        # Stopped between the program's exit and Complete-PkProcess. As above.
+        try { if ($job['KillTree']) { Stop-PkExitedJobTree -Job $job } } catch { }
         $job['Proc'].Dispose()
     }
 }
@@ -2308,14 +2334,14 @@ function Invoke-PkProcessDispatch {
     #
     # The dispatcher keeps its own state on each job hashtable. Don't use these keys
     # for anything else: GroupKey, SlotReleased, Proc, StdoutTask, StderrTask,
-    # Stopwatch, TimeLimit, TimedOut, StartFailureReported, OutputWait,
+    # Stopwatch, TimeLimit, TimedOut, KillTree, StartFailureReported, OutputWait,
     # OutputWaitOver, OutputWaitMs. It also sets Group to
     # the job's group, unless the job already has a Group of its own. The default
     # starter reads FilePath, Arguments (a string as written, or a list quoted one
     # argument per element), WorkingDirectory, OutputEncoding, MaxOutputChars and
     # InheritStdin from the job. A job's TimeoutSeconds key overrides
-    # -TimeoutSeconds, its MaxOutputChars key -MaxOutputChars, and its InheritStdin
-    # key -InheritStdin.
+    # -TimeoutSeconds, and its MaxOutputChars, InheritStdin and KillTreeOnExit keys
+    # the parameters of the same names.
     # .PARAMETER GroupProvider
     # { } returning the next group, or $null when there are no more, and
     # outputting nothing else. Return a list as one group with a comma:
@@ -2378,6 +2404,12 @@ function Invoke-PkProcessDispatch {
     # For the default starter: give each job's program PowerShell's own stdin,
     # as for Start-PkProcess. Without it, its input is empty. A job's own
     # InheritStdin key overrides it either way.
+    # .PARAMETER KillTreeOnExit
+    # When a job's program exits, kill whatever it started that's still running,
+    # so nothing it left behind holds its output open. Only for a program Windows
+    # gave a Job Object of its own, the normal case. A job's own KillTreeOnExit
+    # key overrides it either way. The default -JobPollCompleted does it; with
+    # your own, Complete-PkProcess does, so it needs -JobFinalize to call that.
     # .OUTPUTS
     # An object with GroupResults, Aborted, ForceKilledCount and
     # JobStarterFailedCount. Each group result has GroupInfo (the group), Completed
@@ -2408,7 +2440,8 @@ function Invoke-PkProcessDispatch {
         # default to the same 15000: keep the three in step.
         [int]$StreamTimeoutMs = 15000,
         [int]$MaxOutputChars = 0,
-        [switch]$InheritStdin
+        [switch]$InheritStdin,
+        [switch]$KillTreeOnExit
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
@@ -2430,7 +2463,8 @@ function Invoke-PkProcessDispatch {
     $pkStreamTimeoutMs = $StreamTimeoutMs
     $pkMaxOutputChars = $MaxOutputChars
     $pkInheritStdin = $InheritStdin.IsPresent
-    Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, TimeoutSeconds, StreamTimeoutMs, MaxOutputChars, InheritStdin -Scope Local
+    $pkKillTreeOnExit = $KillTreeOnExit.IsPresent
+    Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, TimeoutSeconds, StreamTimeoutMs, MaxOutputChars, InheritStdin, KillTreeOnExit -Scope Local
 
     # 0 or less would never start a job (or pull a group) and spin forever.
     if ($pkMaxConcurrent -isnot [System.Threading.SemaphoreSlim]) {
@@ -2475,6 +2509,8 @@ function Invoke-PkProcessDispatch {
     # The default poll reads $pkJob['Proc'], so a started job must have one.
     $pkRequireProc = ($null -eq $pkJobPollCompleted)
     if ($null -eq $pkJobPollCompleted) {
+        # The closure below can't see the module's private functions.
+        $pkStopExitedJobTree = ${function:Stop-PkExitedJobTree}
         # Done once the program has exited and its output has been read, so
         # Complete-PkProcess in -JobFinalize has nothing to wait for: waiting
         # there would stall the whole loop. A job whose output a leftover
@@ -2483,12 +2519,15 @@ function Invoke-PkProcessDispatch {
         # job as OutputWaitMs, so a Complete-PkProcess given no -StreamTimeoutMs
         # of its own waits only what's left of it (nothing). After an abort's
         # wait the final pass sets OutputWaitOver: it takes what has arrived.
+        # KillTree (-KillTreeOnExit) kills what the program left running first,
+        # so nothing is left to hold the output.
         # A closure, so it carries this call's $pkStreamTimeoutMs itself
         # rather than finding it by dynamic scope (measured: no slower per
         # job than the plain block on 5.1 or 7).
         $pkJobPollCompleted = {
             param($pkJob)
             if (-not $pkJob['Proc'].HasExited) { return $false }
+            if ($pkJob['KillTree']) { & $pkStopExitedJobTree -Job $pkJob }
             $pkOut = $pkJob['StdoutTask']; $pkErr = $pkJob['StderrTask']
             if (($pkOut -isnot [System.Threading.Tasks.Task] -or $pkOut.IsCompleted) -and ($pkErr -isnot [System.Threading.Tasks.Task] -or $pkErr.IsCompleted)) { return $true }
             if ($pkJob['OutputWaitOver']) { return $true }
@@ -2527,7 +2566,8 @@ function Invoke-PkProcessDispatch {
             -JobPollCompleted $pkJobPollCompleted -JobFinalize $pkJobFinalize -JobAbortCleanup $pkJobAbortCleanup `
             -GroupCompleteCallback $pkGroupCompleteCallback -MaxConcurrent $pkMaxConcurrent -PollCallback $pkPollCallback `
             -CancelToken $pkCancelToken -AbortTimeoutSeconds $pkAbortTimeoutSeconds -MaxQueueAhead $pkMaxQueueAhead `
-            -GroupReleaseCheck $pkGroupReleaseCheck -RequireProc $pkRequireProc -TimeoutSeconds $pkTimeoutSeconds
+            -GroupReleaseCheck $pkGroupReleaseCheck -RequireProc $pkRequireProc -TimeoutSeconds $pkTimeoutSeconds `
+            -KillTreeOnExit $pkKillTreeOnExit
     } finally {
         if ($null -ne $pkOwnCts) {
             Unregister-PkCancellationSource -Cts $pkOwnCts
@@ -2594,7 +2634,8 @@ function Invoke-PkProcessDispatchCore {
         [int]$MaxQueueAhead,
         [scriptblock]$GroupReleaseCheck,
         [bool]$RequireProc = $false,
-        [double]$TimeoutSeconds = 0
+        [double]$TimeoutSeconds = 0,
+        [bool]$KillTreeOnExit = $false
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
@@ -2614,7 +2655,8 @@ function Invoke-PkProcessDispatchCore {
     $pkGroupReleaseCheck = $GroupReleaseCheck
     $pkRequireProc = $RequireProc
     $pkTimeoutSeconds = $TimeoutSeconds
-    Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, RequireProc, TimeoutSeconds -Scope Local
+    $pkKillTreeOnExit = $KillTreeOnExit
+    Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, RequireProc, TimeoutSeconds, KillTreeOnExit -Scope Local
 
     $pkIsSharedBudget = ($pkMaxConcurrent -is [System.Threading.SemaphoreSlim])
 
@@ -2720,6 +2762,9 @@ function Invoke-PkProcessDispatchCore {
                 # Before starting, so a bad key never leaves a program running.
                 $pkStartFailureText = "ProcessDispatch: a job couldn't start: "
                 $pkJob['TimeLimit'] = Get-PkJobTimeLimit -Job $pkJob -DefaultTimeoutSeconds $pkTimeoutSeconds
+                # The null test saves the call, which runs per job.
+                $pkJob['KillTree'] = $pkKillTreeOnExit
+                if ($null -ne $pkJob['KillTreeOnExit']) { $pkJob['KillTree'] = Get-PkJobSwitch -Job $pkJob -Key 'KillTreeOnExit' }
                 $pkStartFailureText = "ProcessDispatch: JobStarter failed to start a job: "
                 $pkCbDone = $false
                 $pkStartedRaw = do { & $pkJobStarter $pkJob; $pkCbDone = $true } while ($false)
@@ -3067,9 +3112,9 @@ function Invoke-PkProcessBatch {
     # .DESCRIPTION
     # Each command is a hashtable: @{ FilePath = ...; Arguments = ... } plus,
     # optionally, WorkingDirectory, OutputEncoding (overrides -OutputEncoding),
-    # TimeoutSeconds (overrides -TimeoutSeconds), MaxOutputChars, InheritStdin
-    # (which override the parameters of the same names) and any keys of your
-    # own, which come back on the result's Command. Inside Invoke-PkRun, Ctrl+C
+    # TimeoutSeconds, MaxOutputChars, InheritStdin and KillTreeOnExit (which
+    # override the parameters of the same names) and any keys of your own, which
+    # come back on the result's Command. Inside Invoke-PkRun, Ctrl+C
     # lets running programs finish (up to -AbortTimeoutSeconds) and starts no new
     # ones; a second Ctrl+C kills them right away. Every command is tried, and one
     # that can't start gets a StartError on its result. Repeats of the same failure
@@ -3102,6 +3147,11 @@ function Invoke-PkProcessBatch {
     # Give each program PowerShell's own stdin, as for Start-PkProcess. Without
     # it, its input is empty. A command's own InheritStdin key overrides it
     # either way.
+    # .PARAMETER KillTreeOnExit
+    # When a program exits, kill whatever it started that's still running, so
+    # nothing it left behind holds its output open. Only for a program Windows
+    # gave a Job Object of its own, the normal case. A command's own
+    # KillTreeOnExit key overrides it either way.
     # .OUTPUTS
     # An object with Results, Aborted and ForceKilledCount. Each result has Command,
     # ExitCode, Stdout, Stderr, StreamTimedOut, StreamError, StartError, Aborted,
@@ -3127,7 +3177,8 @@ function Invoke-PkProcessBatch {
         # default to the same 15000: keep the three in step.
         [int]$StreamTimeoutMs = 15000,
         [int]$MaxOutputChars = 0,
-        [switch]$InheritStdin
+        [switch]$InheritStdin,
+        [switch]$KillTreeOnExit
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
@@ -3141,7 +3192,8 @@ function Invoke-PkProcessBatch {
     $pkStreamTimeoutMs = $StreamTimeoutMs
     $pkMaxOutputChars = $MaxOutputChars
     $pkInheritStdin = $InheritStdin.IsPresent
-    Remove-Variable -Name Commands, MaxConcurrent, OnComplete, AbortTimeoutSeconds, TimeoutSeconds, OutputEncoding, StreamTimeoutMs, MaxOutputChars, InheritStdin -Scope Local
+    $pkKillTreeOnExit = $KillTreeOnExit.IsPresent
+    Remove-Variable -Name Commands, MaxConcurrent, OnComplete, AbortTimeoutSeconds, TimeoutSeconds, OutputEncoding, StreamTimeoutMs, MaxOutputChars, InheritStdin, KillTreeOnExit -Scope Local
 
     # Checked once here, so a bad name fails the call instead of every command.
     $null = Resolve-PkEncoding -Encoding $pkOutputEncoding
@@ -3214,11 +3266,12 @@ function Invoke-PkProcessBatch {
                 $null = & $pkGetJobTimeLimit -Job $pkC
                 $pkCap = & $pkGetJobMaxOutputChars -Job $pkC -DefaultMaxOutputChars $pkMaxOutputChars
                 $pkStdin = & $pkGetJobSwitch -Job $pkC -Key 'InheritStdin' -Default $pkInheritStdin
+                $pkKillTree = & $pkGetJobSwitch -Job $pkC -Key 'KillTreeOnExit' -Default $pkKillTreeOnExit
             } catch {
                 & $pkReportStartFailure $pkC $_
                 continue
             }
-            $pkJobs.Add(@{ FilePath = $pkC['FilePath']; Arguments = $pkC['Arguments']; WorkingDirectory = [string]$pkC['WorkingDirectory']; OutputEncoding = $pkEncoding; TimeoutSeconds = $pkC['TimeoutSeconds']; MaxOutputChars = $pkCap; InheritStdin = $pkStdin; Command = $pkC })
+            $pkJobs.Add(@{ FilePath = $pkC['FilePath']; Arguments = $pkC['Arguments']; WorkingDirectory = [string]$pkC['WorkingDirectory']; OutputEncoding = $pkEncoding; TimeoutSeconds = $pkC['TimeoutSeconds']; MaxOutputChars = $pkCap; InheritStdin = $pkStdin; KillTreeOnExit = $pkKillTree; Command = $pkC })
         }
         return $pkJobs
     }.GetNewClosure()
@@ -3287,7 +3340,7 @@ function Get-PkWorkerSafeFunctionNames {
     return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArguments', 'Stop-PkJobProcesses', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
              'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJobs', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
              'Invoke-PkProcessDispatch', 'Invoke-PkProcessDispatchCore', 'Invoke-PkProcessBatch',
-             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobMaxOutputChars', 'Get-PkJobSwitch', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJobs', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArguments', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
+             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobMaxOutputChars', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJobs', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArguments', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
 }
 
 function Get-PkHandlerParamCount {
