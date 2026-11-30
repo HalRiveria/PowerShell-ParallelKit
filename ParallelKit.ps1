@@ -163,7 +163,7 @@ public static class PkState
 
     // Bump this, and the check after the type definitions, whenever any C#
     // in this file changes: a session keeps the types it compiled first.
-    public const int TypesVersion = 12;
+    public const int TypesVersion = 13;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from
     // worker runspaces, and List<T> is not safe for concurrent writers.
@@ -619,7 +619,8 @@ public static class PkChildProcessJob
     //
     // Everything else copies Process.Start with UseShellExecute = false:
     // command line, Windows' own search for a bare name, CREATE_NO_WINDOW,
-    // stdin, redirected stdout/stderr, and the default encoding.
+    // redirected stdout/stderr, and the default encoding. stdin is NUL, or
+    // PowerShell's own as Process.Start passes it.
     //
     // The pipe ends the child writes to must be inheritable while it's
     // created, and a plain Process.Start elsewhere in PowerShell inherits
@@ -636,6 +637,9 @@ public static class PkChildProcessJob
     private const int STARTF_USESTDHANDLES = 0x100;
     private const int STD_INPUT_HANDLE = -10;
     private const uint HANDLE_FLAG_INHERIT = 1;
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint FILE_SHARE_READ_WRITE = 3;
+    private const uint OPEN_EXISTING = 3;
     private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = (IntPtr)0x20002;
     private static readonly IntPtr PROC_THREAD_ATTRIBUTE_JOB_LIST = (IntPtr)0x2000D;
 
@@ -688,6 +692,10 @@ public static class PkChildProcessJob
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
@@ -867,13 +875,23 @@ public static class PkChildProcessJob
         }
     }
 
+    private static IntPtr OpenNulForRead()
+    {
+        SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.bInheritHandle = 1;
+        IntPtr nul = CreateFile("NUL", GENERIC_READ, FILE_SHARE_READ_WRITE, ref sa, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (nul == new IntPtr(-1)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        return nul;
+    }
+
     // Starts the program in the job, or returns null when it can't do that
     // safely: the caller then uses Process.Start and Assign. fallbackReason
     // says why, for the caller's one-time warning; it stays null where no
     // warning is due (no job, which has its own; the harness switch). Throws
     // Win32Exception when Windows refuses to create the program, as
     // Process.Start does. encoding null: the console's output code page.
-    public static PkStartedProcess TryStart(string fileName, string arguments, string workingDirectory, Encoding encoding, out string fallbackReason)
+    public static PkStartedProcess TryStart(string fileName, string arguments, string workingDirectory, Encoding encoding, bool inheritStdin, out string fallbackReason)
     {
         fallbackReason = null;
         if (TestUseProcessStart || _job == IntPtr.Zero) { return null; }
@@ -891,7 +909,7 @@ public static class PkChildProcessJob
         IntPtr attrSize = IntPtr.Zero;
         int handleCount = 0, jobCount = 0;
         bool attrReady = false, created = false, setupFailed = false;
-        IntPtr stdin = IntPtr.Zero;
+        IntPtr stdin = IntPtr.Zero, nul = IntPtr.Zero;
         PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
 
         startLock.Enter();
@@ -907,12 +925,23 @@ public static class PkChildProcessJob
                     CreateOutputPipe(out outRead, out outWrite);
                     CreateOutputPipe(out errRead, out errWrite);
 
-                    // stdin as Process.Start passes it: PowerShell's own. Listed
-                    // only if inheritable, the only case the child could use it.
-                    stdin = GetStdHandle(STD_INPUT_HANDLE);
-                    uint hflags;
-                    bool stdinInherit = stdin != IntPtr.Zero && stdin != new IntPtr(-1)
-                        && GetHandleInformation(stdin, out hflags) && (hflags & HANDLE_FLAG_INHERIT) != 0;
+                    // NUL, so a program that reads its input gets the end of it
+                    // at once. Or, asked for, PowerShell's own as Process.Start
+                    // passes it: listed only if inheritable, the only case the
+                    // child could use it.
+                    bool stdinInherit = true;
+                    if (inheritStdin)
+                    {
+                        stdin = GetStdHandle(STD_INPUT_HANDLE);
+                        uint hflags;
+                        stdinInherit = stdin != IntPtr.Zero && stdin != new IntPtr(-1)
+                            && GetHandleInformation(stdin, out hflags) && (hflags & HANDLE_FLAG_INHERIT) != 0;
+                    }
+                    else
+                    {
+                        nul = OpenNulForRead();
+                        stdin = nul;
+                    }
                     handleCount = stdinInherit ? 3 : 2;
                     handleArr = Marshal.AllocHGlobal(IntPtr.Size * handleCount);
                     Marshal.WriteIntPtr(handleArr, 0, outWrite);
@@ -981,6 +1010,7 @@ public static class PkChildProcessJob
                 // output never reaches the end.
                 if (outWrite != IntPtr.Zero) { CloseHandle(outWrite); }
                 if (errWrite != IntPtr.Zero) { CloseHandle(errWrite); }
+                if (nul != IntPtr.Zero) { CloseHandle(nul); }
                 if (!created)
                 {
                     if (outRead != IntPtr.Zero) { CloseHandle(outRead); }
@@ -1039,7 +1069,7 @@ public static class PkChildProcessJob
 # A session that loaded an older copy keeps its compiled types. Say so,
 # rather than fail later with a missing-method error. Keep this number in
 # sync with [PkState]::TypesVersion.
-if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 12) {
+if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 13) {
     throw "ParallelKit: this PowerShell session already loaded an older version of the kit, and its compiled parts can't be swapped out. Close this window and start a new one."
 }
 
@@ -1652,6 +1682,9 @@ function Start-PkProcess {
     # cap): past it, the first half and the last half, and the result's
     # StdoutDroppedChars and StderrDroppedChars say how many were left out.
     # The rest is still read, so the program never stalls on a full pipe.
+    # .PARAMETER InheritStdin
+    # Give the program PowerShell's own stdin. Without it, the program's input
+    # is empty: one that reads it gets the end of it at once.
     # .OUTPUTS
     # A hashtable @{ Proc; StdoutTask; StderrTask; Stopwatch }. Proc is the
     # program's Process. Read its output from StdoutTask and StderrTask: Proc's
@@ -1662,12 +1695,13 @@ function Start-PkProcess {
         $Arguments = "",
         [string]$WorkingDirectory = "",
         $OutputEncoding = $null,
-        [int]$MaxOutputChars = 0
+        [int]$MaxOutputChars = 0,
+        [switch]$InheritStdin
     )
     # Invoke-PkProcessWithTimeout, Invoke-PkProcessBatch and Invoke-PkProcessDispatch
     # make the same check, naming themselves: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Start-PkProcess: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
-    return (Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -CallerState $PSCmdlet.SessionState)
+    return (Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState)
 }
 
 function Start-PkProcessCore {
@@ -1681,6 +1715,7 @@ function Start-PkProcessCore {
         [string]$WorkingDirectory = "",
         $OutputEncoding = $null,
         [int]$MaxOutputChars = 0,
+        [switch]$InheritStdin,
         [System.Management.Automation.SessionState]$CallerState
     )
     $encoding = Resolve-PkEncoding -Encoding $OutputEncoding
@@ -1699,6 +1734,10 @@ function Start-PkProcessCore {
     }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError  = $true
+    # On the Process.Start path, an empty stdin is a pipe closed at once below.
+    # On .NET Framework with a UTF-8 console, Process.Start itself has written a
+    # byte-order mark into it by then, and takes no encoding to stop that.
+    $psi.RedirectStandardInput  = -not $InheritStdin
     $psi.CreateNoWindow         = $true
 
     # Relative paths mean your current location, not the process's working
@@ -1728,13 +1767,16 @@ function Start-PkProcessCore {
         # Process.Start, and the job just after (a child it starts at once
         # can miss it then).
         $fallbackReason = $null
-        $started = [PkChildProcessJob]::TryStart($psi.FileName, $psi.Arguments, $psi.WorkingDirectory, $encoding, [ref]$fallbackReason)
+        $started = [PkChildProcessJob]::TryStart($psi.FileName, $psi.Arguments, $psi.WorkingDirectory, $encoding, $InheritStdin, [ref]$fallbackReason)
         if ($null -eq $started) {
             # Once per process: the cost is the same for every program after.
             if ($null -ne $fallbackReason -and [PkChildProcessJob]::ClaimFallbackWarning()) {
                 Write-PkMessage ("[WARNING] Starting programs with Process.Start and adding them to the Job Object just after, because " + $fallbackReason + ". A child a program starts straight away (cmd /c tool.exe) can escape the cleanup if PowerShell is killed outright. Shown once.") -Level Warn
             }
             $proc = [System.Diagnostics.Process]::Start($psi)
+            if (-not $InheritStdin) {
+                try { $proc.StandardInput.Close() } catch { }   # nothing is written, so a failed close is a pipe whose program has already gone
+            }
         }
     } catch {
         $tried = ""
@@ -1933,6 +1975,19 @@ function Get-PkJobMaxOutputChars {
         throw ("MaxOutputChars must be a whole number of characters, 0 (no cap) or more (got '" + $value + "').")
     }
     return [int]$cap
+}
+
+function Get-PkJobSwitch {
+    # A job's own $true/$false key (InheritStdin), else the default: the
+    # engine's switch of the same name. Throws on anything else, as
+    # Get-PkJobTimeLimit does for TimeoutSeconds. Text is taken ('True', as a
+    # CSV gives it), but not a number.
+    param([hashtable]$Job, [string]$Key, [bool]$Default = $false)
+    $value = $Job[$Key]
+    if ($null -eq $value) { return $Default }
+    $on = $false
+    if (-not [bool]::TryParse([string]$value, [ref]$on)) { throw ($Key + " must be `$true or `$false (got '" + $value + "').") }
+    return $on
 }
 
 function Stop-PkTimedOutJob {
@@ -2175,6 +2230,9 @@ function Invoke-PkProcessWithTimeout {
     # .PARAMETER MaxOutputChars
     # Keep at most this many characters of each output stream, as for
     # Start-PkProcess (default 0, no cap).
+    # .PARAMETER InheritStdin
+    # Give the program PowerShell's own stdin, as for Start-PkProcess. Without
+    # it, the program's input is empty.
     # .PARAMETER IgnoreAbort
     # Keep going during an abort, for a cleanup or restore step that has to run
     # because of it.
@@ -2193,6 +2251,7 @@ function Invoke-PkProcessWithTimeout {
         [string]$WorkingDirectory = "",
         $OutputEncoding = $null,
         [int]$MaxOutputChars = 0,
+        [switch]$InheritStdin,
         [switch]$IgnoreAbort
     )
     # Checked before starting anything: 0 or less would kill the program at once.
@@ -2202,7 +2261,7 @@ function Invoke-PkProcessWithTimeout {
     # Start-PkProcess, Invoke-PkProcessBatch and Invoke-PkProcessDispatch make the
     # same check: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Invoke-PkProcessWithTimeout: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
-    $job = Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -CallerState $PSCmdlet.SessionState
+    $job = Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState
     try {
         # Short slices, so an abort or cancel is noticed within a moment.
         $waited  = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2253,9 +2312,10 @@ function Invoke-PkProcessDispatch {
     # OutputWaitOver, OutputWaitMs. It also sets Group to
     # the job's group, unless the job already has a Group of its own. The default
     # starter reads FilePath, Arguments (a string as written, or a list quoted one
-    # argument per element), WorkingDirectory, OutputEncoding and MaxOutputChars
-    # from the job. A job's TimeoutSeconds key overrides -TimeoutSeconds, and its
-    # MaxOutputChars key -MaxOutputChars.
+    # argument per element), WorkingDirectory, OutputEncoding, MaxOutputChars and
+    # InheritStdin from the job. A job's TimeoutSeconds key overrides
+    # -TimeoutSeconds, its MaxOutputChars key -MaxOutputChars, and its InheritStdin
+    # key -InheritStdin.
     # .PARAMETER GroupProvider
     # { } returning the next group, or $null when there are no more, and
     # outputting nothing else. Return a list as one group with a comma:
@@ -2314,6 +2374,10 @@ function Invoke-PkProcessDispatch {
     # For the default starter: keep at most this many characters of each job's
     # output streams, as for Start-PkProcess (default 0, no cap). A job's own
     # MaxOutputChars key overrides it, and 0 there opts the job out.
+    # .PARAMETER InheritStdin
+    # For the default starter: give each job's program PowerShell's own stdin,
+    # as for Start-PkProcess. Without it, its input is empty. A job's own
+    # InheritStdin key overrides it either way.
     # .OUTPUTS
     # An object with GroupResults, Aborted, ForceKilledCount and
     # JobStarterFailedCount. Each group result has GroupInfo (the group), Completed
@@ -2343,7 +2407,8 @@ function Invoke-PkProcessDispatch {
         # Complete-PkProcess's and Invoke-PkProcessBatch's -StreamTimeoutMs
         # default to the same 15000: keep the three in step.
         [int]$StreamTimeoutMs = 15000,
-        [int]$MaxOutputChars = 0
+        [int]$MaxOutputChars = 0,
+        [switch]$InheritStdin
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
@@ -2364,7 +2429,8 @@ function Invoke-PkProcessDispatch {
     $pkTimeoutSeconds = $TimeoutSeconds
     $pkStreamTimeoutMs = $StreamTimeoutMs
     $pkMaxOutputChars = $MaxOutputChars
-    Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, TimeoutSeconds, StreamTimeoutMs, MaxOutputChars -Scope Local
+    $pkInheritStdin = $InheritStdin.IsPresent
+    Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, TimeoutSeconds, StreamTimeoutMs, MaxOutputChars, InheritStdin -Scope Local
 
     # 0 or less would never start a job (or pull a group) and spin forever.
     if ($pkMaxConcurrent -isnot [System.Threading.SemaphoreSlim]) {
@@ -2398,7 +2464,7 @@ function Invoke-PkProcessDispatch {
         $pkCallerState = $PSCmdlet.SessionState
         $pkJobStarter = {
             param($pkJob)
-            $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobMaxOutputChars -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars)
+            $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobMaxOutputChars -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
             # Start-PkProcessCore's four keys (it builds them in two places); the
             # batch's starter copies them too: a new key goes in all four.
             $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
@@ -3001,13 +3067,13 @@ function Invoke-PkProcessBatch {
     # .DESCRIPTION
     # Each command is a hashtable: @{ FilePath = ...; Arguments = ... } plus,
     # optionally, WorkingDirectory, OutputEncoding (overrides -OutputEncoding),
-    # TimeoutSeconds (overrides -TimeoutSeconds) and any keys of your own, which
-    # come back on the result's Command. Inside
-    # Invoke-PkRun, Ctrl+C lets running programs finish (up to -AbortTimeoutSeconds)
-    # and starts no new ones; a second Ctrl+C kills them right away. Every
-    # command is tried, and one that can't start gets a StartError on its result.
-    # Repeats of the same failure for the same program are reported once, with a
-    # count at the end.
+    # TimeoutSeconds (overrides -TimeoutSeconds), MaxOutputChars, InheritStdin
+    # (which override the parameters of the same names) and any keys of your
+    # own, which come back on the result's Command. Inside Invoke-PkRun, Ctrl+C
+    # lets running programs finish (up to -AbortTimeoutSeconds) and starts no new
+    # ones; a second Ctrl+C kills them right away. Every command is tried, and one
+    # that can't start gets a StartError on its result. Repeats of the same failure
+    # for the same program are reported once, with a count at the end.
     # .PARAMETER Commands
     # The command hashtables. $null or empty returns no results.
     # .PARAMETER MaxConcurrent
@@ -3032,6 +3098,10 @@ function Invoke-PkProcessBatch {
     # Keep at most this many characters of each program's output streams, as
     # for Start-PkProcess (default 0, no cap). A command's own MaxOutputChars
     # key overrides it, and 0 there opts the command out.
+    # .PARAMETER InheritStdin
+    # Give each program PowerShell's own stdin, as for Start-PkProcess. Without
+    # it, its input is empty. A command's own InheritStdin key overrides it
+    # either way.
     # .OUTPUTS
     # An object with Results, Aborted and ForceKilledCount. Each result has Command,
     # ExitCode, Stdout, Stderr, StreamTimedOut, StreamError, StartError, Aborted,
@@ -3056,7 +3126,8 @@ function Invoke-PkProcessBatch {
         # Complete-PkProcess's and Invoke-PkProcessDispatch's -StreamTimeoutMs
         # default to the same 15000: keep the three in step.
         [int]$StreamTimeoutMs = 15000,
-        [int]$MaxOutputChars = 0
+        [int]$MaxOutputChars = 0,
+        [switch]$InheritStdin
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
@@ -3069,7 +3140,8 @@ function Invoke-PkProcessBatch {
     $pkOutputEncoding = $OutputEncoding
     $pkStreamTimeoutMs = $StreamTimeoutMs
     $pkMaxOutputChars = $MaxOutputChars
-    Remove-Variable -Name Commands, MaxConcurrent, OnComplete, AbortTimeoutSeconds, TimeoutSeconds, OutputEncoding, StreamTimeoutMs, MaxOutputChars -Scope Local
+    $pkInheritStdin = $InheritStdin.IsPresent
+    Remove-Variable -Name Commands, MaxConcurrent, OnComplete, AbortTimeoutSeconds, TimeoutSeconds, OutputEncoding, StreamTimeoutMs, MaxOutputChars, InheritStdin -Scope Local
 
     # Checked once here, so a bad name fails the call instead of every command.
     $null = Resolve-PkEncoding -Encoding $pkOutputEncoding
@@ -3098,6 +3170,7 @@ function Invoke-PkProcessBatch {
     $pkStartProcessCore = ${function:Start-PkProcessCore}
     $pkGetJobTimeLimit = ${function:Get-PkJobTimeLimit}
     $pkGetJobMaxOutputChars = ${function:Get-PkJobMaxOutputChars}
+    $pkGetJobSwitch = ${function:Get-PkJobSwitch}
     $pkGetStartFailureCause = ${function:Get-PkStartFailureCause}
     $pkWriteCallbackLoopWarning = ${function:Write-PkCallbackLoopWarning}
     # Invoke-PkCallback's -PkContext: callbacks that used continue/break are
@@ -3140,11 +3213,12 @@ function Invoke-PkProcessBatch {
             try {
                 $null = & $pkGetJobTimeLimit -Job $pkC
                 $pkCap = & $pkGetJobMaxOutputChars -Job $pkC -DefaultMaxOutputChars $pkMaxOutputChars
+                $pkStdin = & $pkGetJobSwitch -Job $pkC -Key 'InheritStdin' -Default $pkInheritStdin
             } catch {
                 & $pkReportStartFailure $pkC $_
                 continue
             }
-            $pkJobs.Add(@{ FilePath = $pkC['FilePath']; Arguments = $pkC['Arguments']; WorkingDirectory = [string]$pkC['WorkingDirectory']; OutputEncoding = $pkEncoding; TimeoutSeconds = $pkC['TimeoutSeconds']; MaxOutputChars = $pkCap; Command = $pkC })
+            $pkJobs.Add(@{ FilePath = $pkC['FilePath']; Arguments = $pkC['Arguments']; WorkingDirectory = [string]$pkC['WorkingDirectory']; OutputEncoding = $pkEncoding; TimeoutSeconds = $pkC['TimeoutSeconds']; MaxOutputChars = $pkCap; InheritStdin = $pkStdin; Command = $pkC })
         }
         return $pkJobs
     }.GetNewClosure()
@@ -3152,7 +3226,7 @@ function Invoke-PkProcessBatch {
     $pkJobStarter = {
         param($pkJob)
         try {
-            $pkStarted = & $pkStartProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory $pkJob['WorkingDirectory'] -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars $pkJob['MaxOutputChars']
+            $pkStarted = & $pkStartProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory $pkJob['WorkingDirectory'] -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars $pkJob['MaxOutputChars'] -InheritStdin:$pkJob['InheritStdin']
         } catch {
             $pkJob['StartFailureReported'] = $true
             & $pkReportStartFailure $pkJob['Command'] $_
@@ -3213,7 +3287,7 @@ function Get-PkWorkerSafeFunctionNames {
     return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArguments', 'Stop-PkJobProcesses', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
              'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJobs', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
              'Invoke-PkProcessDispatch', 'Invoke-PkProcessDispatchCore', 'Invoke-PkProcessBatch',
-             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobMaxOutputChars', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJobs', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArguments', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
+             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobMaxOutputChars', 'Get-PkJobSwitch', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJobs', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArguments', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
 }
 
 function Get-PkHandlerParamCount {
