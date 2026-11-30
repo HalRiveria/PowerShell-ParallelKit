@@ -59,7 +59,8 @@ if ($badSections.Count -gt 0) {
 
 function Test-HarnessSection {
     # Whether to run a section; prints its heading if so. The sections' bodies
-    # aren't indented: they run in the script's own scope, as most of the file.
+    # aren't indented: they run in the script's own scope, and they're most of
+    # the file.
     param([string]$Name, [string]$Title)
     if ($script:onlySections.Count -gt 0 -and $Name -ne 'A' -and $script:onlySections -notcontains $Name) { return $false }
     Write-Host ("=== " + $Name + ": " + $Title + " ===") -ForegroundColor Cyan
