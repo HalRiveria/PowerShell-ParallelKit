@@ -1946,7 +1946,7 @@ function Stop-PkJobProcesses {
     param([System.Collections.Generic.List[hashtable]]$Jobs)
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
-    foreach ($job in $Jobs) { if ($job['KillTree']) { Stop-PkExitedJobTree -Job $job } }
+    foreach ($job in $Jobs) { if ($job['KillTree']) { try { Stop-PkExitedJobTree -Job $job } catch { } } }  # best effort, as above
 }
 
 function Get-PkJobTimeLimit {
