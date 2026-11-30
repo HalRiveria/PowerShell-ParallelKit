@@ -179,6 +179,9 @@ public static class PkState
     // module by name, under "<PSModulePath>|<name>".
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ModuleFound =
         new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+    // Get-PkPredefinedVariables' answer for this session.
+    public static HashSet<string> PredefinedVariables = null;
 }
 '@ -Language CSharp
 }
@@ -4045,6 +4048,113 @@ function Get-PkScriptBlockJobMessage {
         "Pass its text instead (`$sb.ToString()) and rebuild it in the worker with [scriptblock]::Create(`$text), or pass -CheckWorkerSafety:`$false to skip this check.")
 }
 
+function Get-PkPredefinedVariables {
+    # The names a worker can read without declaring them: what a fresh
+    # runspace has, what PowerShell makes on demand, and the kit's own worker
+    # globals. Read once per session.
+    $known = [PkState]::PredefinedVariables
+    if ($null -ne $known) { return ,$known }
+    $known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $ps = [PowerShell]::Create()
+    try {
+        $null = $ps.AddScript('Get-ChildItem Variable: | ForEach-Object { $_.Name }')
+        foreach ($name in $ps.EndInvoke($ps.BeginInvoke())) { $null = $known.Add([string]$name) }
+    } finally { $ps.Dispose() }
+    # A fixed list, since PowerShell only makes these where they mean
+    # something (in a pipeline, after -match or a program, in an event's
+    # action, ...), so a fresh runspace has none of them.
+    foreach ($name in '_', 'PSItem', 'Matches', 'LASTEXITCODE', 'this', 'PSCmdlet', 'foreach', 'switch', 'OFS', 'PROFILE',
+        'Event', 'EventArgs', 'EventSubscriber', 'Sender', 'SourceIdentifier', 'PSSenderInfo', 'PSDebugContext', 'PSLogUserData', 'PSModuleAutoLoadingPreference') { $null = $known.Add($name) }
+    # Automatic or preference variables only one of 5.1 and 7 has, so a worker
+    # written for both can test for them.
+    foreach ($name in 'IsWindows', 'IsLinux', 'IsMacOS', 'IsCoreCLR', 'PSStyle', 'EnabledExperimentalFeatures', 'PSNativeCommandArgumentPassing', 'PSNativeCommandUseErrorActionPreference',
+        'ConsoleFileName', 'MaximumAliasCount', 'MaximumDriveCount', 'MaximumErrorCount', 'MaximumFunctionCount', 'MaximumVariableCount') { $null = $known.Add($name) }
+    $null = $known.Add('PkWorkerQueue'); $null = $known.Add('PkCancelToken')
+    [PkState]::PredefinedVariables = $known
+    return ,$known
+}
+
+function Get-PkCommandVariables {
+    # The variables a command assigns by name, where the name is written out:
+    # -OutVariable x and the like, Set-Variable x, Import-LocalizedData x.
+    param([System.Management.Automation.Language.CommandAst]$Command)
+    $fillers = @('OutVariable', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'PipelineVariable',
+        'SessionVariable', 'ResponseHeadersVariable', 'StatusCodeVariable', 'BindingVariable', 'Variable')
+    $fillerAliases = @('ov', 'ev', 'wv', 'iv', 'pv', 'rhv', 'sv')
+    # Without a module prefix (Microsoft.PowerShell.Utility\Set-Variable).
+    $namesFirst = ([string]$Command.GetCommandName() -replace '^.*\\', '') -in @('Set-Variable', 'New-Variable', 'sv', 'nv', 'set', 'Import-LocalizedData')
+    # Those commands' other parameters that take a value, so it isn't read as
+    # the name.
+    $takesValue = @('Value', 'Description', 'Option', 'Scope', 'Visibility', 'Include', 'Exclude', 'FileName', 'BaseDirectory', 'UICulture', 'SupportedCommand',
+        'ErrorAction', 'WarningAction', 'InformationAction', 'ProgressAction', 'OutBuffer', 'ea', 'wa', 'infa', 'proga', 'ob')
+    $expect = ''            # what the next bare element is: a parameter's 'name' or 'value', or nothing's
+    $positionalDone = $false
+    foreach ($element in ($Command.CommandElements | Select-Object -Skip 1)) {
+        $value = $element
+        if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+            $parameter = $element.ParameterName
+            $kind = ''
+            # Shortened names too (-ErrorVar), as PowerShell takes them.
+            if ($parameter -in $fillerAliases -or ($parameter.Length -ge 4 -and @($fillers -like ($parameter + '*')).Count -gt 0)) { $kind = 'name' }
+            elseif ($namesFirst -and 'Name' -like ($parameter + '*')) { $kind = 'name'; $positionalDone = $true }
+            elseif (@($takesValue -like ($parameter + '*')).Count -gt 0) { $kind = 'value' }
+            $expect = ''
+            if ($null -eq $element.Argument) { $expect = $kind; continue }
+            $value = $element.Argument
+        } else {
+            $kind = $expect
+            $expect = ''
+            if ($kind -eq '' -and $namesFirst -and -not $positionalDone) { $kind = 'name'; $positionalDone = $true }
+        }
+        if ($kind -ne 'name') { continue }
+        $items = @($value)
+        if ($value -is [System.Management.Automation.Language.ArrayLiteralAst]) { $items = @($value.Elements) }
+        foreach ($item in $items) {
+            if ($item -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $item.Value.TrimStart('+') -replace '^(global|script|local|private):', '' }
+        }
+    }
+}
+
+function Get-PkUndeclaredVariables {
+    # The variable reads in a worker's code whose variable it never declares
+    # or assigns, anywhere in it (order is ignored), as VariableExpressionAsts.
+    # Left out: $global: and drive-qualified ones.
+    param([System.Management.Automation.Language.Ast]$Ast)
+    $declared = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $reads = [System.Collections.Generic.List[object]]::new()
+    $targets = [System.Collections.Generic.Stack[object]]::new()
+    foreach ($node in $Ast.FindAll({ $true }, $true)) {
+        switch ($node.GetType().Name) {
+            'VariableExpressionAst'   { $reads.Add($node) }
+            'ParameterAst'            { $targets.Push($node.Name) }
+            'AssignmentStatementAst'  { $targets.Push($node.Left) }
+            'ForEachStatementAst'     { $targets.Push($node.Variable) }
+            'DataStatementAst'        { if ($node.Variable) { $null = $declared.Add($node.Variable) } }
+            'UnaryExpressionAst'      { if ([string]$node.TokenKind -match '^(Prefix|Postfix)?(PlusPlus|MinusMinus)$') { $targets.Push($node.Child) } }
+            'ConvertExpressionAst'    { if ($node.Type.TypeName.FullName -eq 'ref') { $targets.Push($node.Child) } }
+            'CommandAst'              { foreach ($name in (Get-PkCommandVariables -Command $node)) { $null = $declared.Add($name) } }
+        }
+        # An assignment's target, unwrapped: [int]$x, ($x) and $x, $y. Not
+        # $x.Key or $x[0], which read $x.
+        while ($targets.Count -gt 0) {
+            $target = $targets.Pop()
+            if ($target -is [System.Management.Automation.Language.VariableExpressionAst]) { $null = $declared.Add(($target.VariablePath.UserPath -replace '^(global|script|local|private|variable):', '')) }
+            elseif ($target -is [System.Management.Automation.Language.AttributedExpressionAst]) { $targets.Push($target.Child) }   # [int]$x too: a convert is one of these
+            elseif ($target -is [System.Management.Automation.Language.ArrayLiteralAst]) { foreach ($element in $target.Elements) { $targets.Push($element) } }
+            elseif ($target -is [System.Management.Automation.Language.CommandExpressionAst]) { $targets.Push($target.Expression) }
+            elseif ($target -is [System.Management.Automation.Language.PipelineAst] -and $target.PipelineElements.Count -eq 1) { $targets.Push($target.PipelineElements[0]) }
+            elseif ($target -is [System.Management.Automation.Language.ParenExpressionAst]) { $targets.Push($target.Pipeline) }
+        }
+    }
+    $predefined = Get-PkPredefinedVariables
+    foreach ($read in $reads) {
+        $path = $read.VariablePath
+        if ($path.IsDriveQualified -or $path.IsGlobal -or $path.UserPath -like 'variable:*') { continue }   # PowerShell doesn't count Variable: as a drive there
+        $name = $path.UserPath -replace '^(script|local|private):', ''
+        if (-not $declared.Contains($name) -and -not $predefined.Contains($name)) { $read }
+    }
+}
+
 function Test-PkWorkerSafety {
     # .SYNOPSIS
     # Checks worker code against the worker rules without running it.
@@ -4056,8 +4166,12 @@ function Test-PkWorkerSafety {
     #                    worker, uses $script:
     #   DelegateCast     a scriptblock is cast to a .NET delegate, or passed into
     #                    a .NET method or constructor that turns it into one
+    #   UndeclaredVariable  the worker reads a variable it never declares or
+    #                    assigns: your script's variables, and what
+    #                    .GetNewClosure() captured, don't reach a worker
     # Put "# pk:ignore" on a line to accept a finding there. Commands run through a
-    # variable (& $cmd) aren't seen.
+    # variable (& $cmd) aren't seen. Variables count as assigned wherever in the
+    # worker that happens, and $global: ones aren't checked.
     # .PARAMETER WorkerScript
     # The worker scriptblock.
     # .PARAMETER SharedFunctionNames
@@ -4163,6 +4277,22 @@ function Test-PkWorkerSafetyCore {
                 if ($ref.Extent.StartScriptPosition.Line -match '#\s*pk:ignore') { continue }
                 $findings.Add([pscustomobject][ordered]@{ Rule = 'ScriptVariable'; Where = $t.Where; Line = $ref.Extent.StartLineNumber
                                  Text = ($t.Where + " (line " + $ref.Extent.StartLineNumber + ") uses `$" + $ref.VariablePath.UserPath + " - it can silently read as empty in a worker") })
+            }
+        }
+
+        # Not shared functions: one reading its caller's variables is ordinary.
+        # Each name once, at its first line without pk:ignore. A $script: the
+        # rule above looked at isn't a second finding.
+        if ($t.IsWorkerBody) {
+            $closureNote = ""
+            if ($null -ne $WorkerScript.Module -and $WorkerScript.Module.Name -like '__DynamicModule_*') { $closureNote = ".GetNewClosure() doesn't carry variables into a worker: " }
+            $seenNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($ref in (Get-PkUndeclaredVariables -Ast $ast)) {
+                if ($seenRefs.Contains($ref.Extent.StartOffset)) { continue }
+                if ($ref.Extent.StartScriptPosition.Line -match '#\s*pk:ignore') { continue }
+                if (-not $seenNames.Add($ref.VariablePath.UserPath)) { continue }
+                $findings.Add([pscustomobject][ordered]@{ Rule = 'UndeclaredVariable'; Where = $t.Where; Line = $ref.Extent.StartLineNumber
+                                 Text = ($t.Where + " (line " + $ref.Extent.StartLineNumber + ") reads `$" + $ref.VariablePath.UserPath + ", which it never declares or assigns, so it's empty in a worker - " + $closureNote + "pass it as a job value, or add '# pk:ignore' if something the worker runs sets it") })
             }
         }
 
