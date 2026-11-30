@@ -241,7 +241,7 @@ Programs run in your current location (`Get-Location`) unless a command says oth
 </details>
 
 <details>
-<summary>Defaults, time limits and output caps</summary>
+<summary>Defaults, time limits, output caps and input</summary>
 
 `-OnComplete` runs as each command finishes, but only for commands that actually ran. Check `Results` for the ones that couldn't start or were aborted. A progress counter driven from `-OnComplete` won't reach the total if any did, so count from `$batch.Results` afterwards for the final numbers. Defaults: `-MaxConcurrent` 4, `-AbortTimeoutSeconds` 60 (how long Ctrl+C waits for running programs), `-TimeoutSeconds` 0 (no limit). The runspace engine's names, `-MaxParallel` and `-DrainTimeoutSeconds`, work here too, and on the dispatcher.
 
@@ -249,7 +249,9 @@ Programs run in your current location (`Get-Location`) unless a command says oth
 
 `-MaxOutputChars 100000` keeps at most 100,000 characters of each program's stdout and stderr. Past that, the first half and the last half are kept, so the start and the end of a long log are both there, and `StdoutDroppedChars` / `StderrDroppedChars` say how many characters were left out. The rest is still read, so the program never stalls on a full pipe. The default, 0, keeps everything. A command's own `MaxOutputChars` key overrides it; 0 opts that command out. `Start-PkProcess`, `Invoke-PkProcessWithTimeout` and the dispatcher take it too.
 
-Both per-command keys go on the command itself, for example one that keeps all of its output and gets 30 seconds: `@{ FilePath = 'tool.exe'; Arguments = @('x'); MaxOutputChars = 0; TimeoutSeconds = 30 }`.
+A program's input (stdin) is empty: one that reads it gets the end of it at once, rather than waiting for input or taking what was meant for your script. `-InheritStdin` gives programs PowerShell's own stdin instead, as they had before 3.5. A command's own `InheritStdin` key, `$true` or `$false`, overrides it either way. `Start-PkProcess`, `Invoke-PkProcessWithTimeout` and the dispatcher take it too. `timeout.exe` (`cmd /c timeout /t 5`) refuses to run with empty input: "Input redirection is not supported". To wait inside a command, use `ping -n 6 127.0.0.1 >nul` (about 5 seconds). `-InheritStdin` brings `timeout.exe` back only if your script's own stdin is a console.
+
+The per-command keys go on the command itself, for example one that keeps all of its output and gets 30 seconds: `@{ FilePath = 'tool.exe'; Arguments = @('x'); MaxOutputChars = 0; TimeoutSeconds = 30 }`.
 
 `-StreamTimeoutMs` (default 15000) is how long to wait for a program's output after it exits; see `StreamTimedOut` in [Process results](#process-results).
 
@@ -521,7 +523,7 @@ All of these callbacks run on whichever thread called the dispatcher: the main t
   - **With your own `-JobPollCompleted`**, none of this applies: `Complete-PkProcess` waits as it does anywhere else.
 - To retry a job or add follow-up work, enqueue job hashtables onto `$pending` inside `-JobFinalize`. They join the same group, and the group isn't complete until they've all finished. A retry can start within milliseconds of the failure, so cap the number of retries, and don't count on the gap for something like a locked file to clear.
 - `-JobAbortCleanup { param($job) }` is called for each job an abort killed or kept from starting, to remove its partial output.
-- `-TimeoutSeconds 600` kills a job's program, and anything it started, if it's still running after 10 minutes. The default, 0, means no limit, and it can be fractional. A job's own `TimeoutSeconds` key overrides it; 0 opts the job out, and a bad value is a failed start. `-MaxOutputChars` works the same way, with a job's `MaxOutputChars` key, for the default starter. The killed job still goes through `-JobFinalize`, where `$job['TimedOut']` is `$true`, and other jobs carry on. The limit stays in force while an abort waits for running jobs. A retry gets a fresh clock. A job whose `.Proc` isn't a process isn't timed: `-JobPollCompleted` is the place for its limit.
+- `-TimeoutSeconds 600` kills a job's program, and anything it started, if it's still running after 10 minutes. The default, 0, means no limit, and it can be fractional. A job's own `TimeoutSeconds` key overrides it; 0 opts the job out, and a bad value is a failed start. `-MaxOutputChars` and `-InheritStdin` work the same way, with a job's `MaxOutputChars` and `InheritStdin` keys, for the default starter. The killed job still goes through `-JobFinalize`, where `$job['TimedOut']` is `$true`, and other jobs carry on. The limit stays in force while an abort waits for running jobs. A retry gets a fresh clock. A job whose `.Proc` isn't a process isn't timed: `-JobPollCompleted` is the place for its limit.
 - The dispatcher keeps its state on the job hashtables. Don't use these names for your own job fields: `GroupKey`, `SlotReleased`, `Proc`, `StdoutTask`, `StderrTask`, `Stopwatch`, `TimeLimit`, `TimedOut`, `StartFailureReported`, `OutputWait`, `OutputWaitOver`, `OutputWaitMs`. (`Group` is yours if you set it yourself.)
 
 </details>
@@ -615,7 +617,8 @@ Other pieces: `Request-PkAbort` triggers the same abort from code. `Test-PkAbort
 - After changing `ParallelKit.ps1` itself, start a new PowerShell window. A session keeps the kit's compiled parts until it closes; the kit tells you if it finds an older copy loaded.
 - One `Invoke-PkRun` at a time per PowerShell process: a call made while one is already running, nested or from another runspace, just runs inside it. Several dispatchers can run at once inside one run (one per runspace job, say); they share its abort state and can share a `SemaphoreSlim` to enforce a combined concurrency limit.
 - A worker stuck inside a long .NET call can't be interrupted. Force-stop stops waiting for it and returns. The worker is NOT killed: once that call returns it can carry on to the end of its script. Before any step that can't be undone (deleting a source file, say), have the worker check `Test-PkCancelRequested` and skip the step if it's true.
-- Programs run hidden, and there's no way to send them input. A program that stops to ask a question will sit there until it's killed.
+- Programs run hidden, and there's no way to send them input. A program that reads its stdin finds it empty, so one that stops to ask a question usually gives up or takes its default. One that reads the keyboard directly (through a console of its own) sits there until it's killed, as does one that waits on your script's stdin under `-InheritStdin`. `timeout.exe` won't run at all without `-InheritStdin` and a console; see [Run a list of programs](#run-a-list-of-programs).
+- If a program can't be started inside the Job Object (`Initialize-ParallelKit`'s `StartMode` isn't `CreatedInJob`, or the one-time warning says so), then on Windows PowerShell with a UTF-8 console its stdin isn't quite empty: .NET Framework puts a byte-order mark in it.
 - A program's output is collected in memory and handed over when it exits; there's no live line-by-line output. A program that prints gigabytes will use that much memory, unless `-MaxOutputChars` caps what's kept. A batch keeps every result, output included, until it returns, which adds up over thousands of chatty programs. If you only need the output in `-OnComplete`, drop it there with `$result.Stdout = $null; $result.Stderr = $null` and it's freed as the batch goes.
 - Child-process cleanup has the gaps listed under [Process-tree cleanup limitations](#process-tree-cleanup-limitations).
 
