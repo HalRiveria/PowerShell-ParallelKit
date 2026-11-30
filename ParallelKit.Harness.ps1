@@ -5573,6 +5573,56 @@ try {
 Write-Host ""
 }
 
+# ==============================================================================
+if (Test-HarnessSection 'BK' "the worker-safety check looks a module up once") {
+# Whether a worker can load the module a command comes from is asked of
+# Get-Module -ListAvailable, which searches all of PSModulePath on 5.1. Counted
+# with a stand-in Get-Module inside the kit, and two modules of the harness's
+# own: one on PSModulePath, one imported by path from elsewhere.
+Reset-Harness
+$bkRoot = Join-Path $env:TEMP ("pk-bk-" + [guid]::NewGuid().ToString("N"))
+$bkTag = [guid]::NewGuid().ToString("N").Substring(0, 8)
+foreach ($bkKind in 'On', 'Off') {
+    $bkDir = Join-Path $bkRoot ($bkKind + '\PkBk' + $bkKind + $bkTag)
+    $null = [System.IO.Directory]::CreateDirectory($bkDir)
+    [System.IO.File]::WriteAllText((Join-Path $bkDir ('PkBk' + $bkKind + $bkTag + '.psm1')), ('function Get-PkBk' + $bkKind + $bkTag + ' { 1 }'))
+}
+$bkOldPath = $env:PSModulePath
+$bkKit = Get-Module ParallelKit
+$bkLookups = [System.Collections.Generic.List[string]]::new()
+& $bkKit { param($log) Set-Item -Path 'Function:script:Get-Module' -Value { $log.Add(($args -join ' ')); Microsoft.PowerShell.Core\Get-Module @args }.GetNewClosure() } $bkLookups
+try {
+    $env:PSModulePath = (Join-Path $bkRoot 'On') + ';' + $bkOldPath
+    Import-Module ('PkBkOn' + $bkTag)
+    Import-Module (Join-Path $bkRoot ('Off\PkBkOff' + $bkTag + '\PkBkOff' + $bkTag + '.psm1'))
+    $bkOnWorker = [scriptblock]::Create('param($Id) Get-PkBkOn' + $bkTag)
+    $bkOffWorker = [scriptblock]::Create('param($Id) Get-PkBkOff' + $bkTag)
+
+    $bkFindings = foreach ($i in 1..3) { (Test-PkWorkerSafety -WorkerScript $bkOnWorker).Count }
+    $bkFirst = @($bkLookups | Where-Object { $_ -like '*-ListAvailable*' }).Count
+    Test-Assert (($bkFindings -join ',') -eq '0,0,0' -and $bkFirst -eq 1) ("three checks of a worker using one module look it up once (findings " + ($bkFindings -join ',') + ", lookups " + $bkFirst + ")")
+    $bkRun = foreach ($i in 1..2) { (Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ Id = 1 } -WorkerScript $bkOnWorker).CrashedCount }
+    $bkSecond = @($bkLookups | Where-Object { $_ -like '*-ListAvailable*' }).Count
+    Test-Assert (($bkRun -join ',') -eq '0,0' -and $bkSecond -eq 1) ("and so do the runs after them (crashes " + ($bkRun -join ',') + ", lookups " + $bkSecond + ")")
+
+    # A module that isn't found is remembered too, until PSModulePath changes:
+    # the message says to put the module there.
+    $bkLookups.Clear()
+    $bkFindings = foreach ($i in 1..2) { $bkFound = Test-PkWorkerSafety -WorkerScript $bkOffWorker; [string]$bkFound.Count + $bkFound[0].Rule }
+    $bkFirst = @($bkLookups | Where-Object { $_ -like '*-ListAvailable*' }).Count
+    Test-Assert (($bkFindings -join ',') -eq '1MissingFunction,1MissingFunction' -and $bkFirst -eq 1) ("a module a worker can't load is still found out, and looked up once (" + ($bkFindings -join ',') + ", lookups " + $bkFirst + ")")
+    $env:PSModulePath = (Join-Path $bkRoot 'Off') + ';' + $env:PSModulePath
+    $bkFindings = (Test-PkWorkerSafety -WorkerScript $bkOffWorker).Count
+    Test-Assert ($bkFindings -eq 0) ("a module put on PSModulePath after that is looked up again (findings " + $bkFindings + ")")
+} finally {
+    $env:PSModulePath = $bkOldPath
+    & $bkKit { Remove-Item -Path 'Function:Get-Module' }
+    Remove-Module ('PkBkOn' + $bkTag), ('PkBkOff' + $bkTag) -ErrorAction SilentlyContinue
+    [System.IO.Directory]::Delete($bkRoot, $true)
+}
+Write-Host ""
+}
+
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
 
