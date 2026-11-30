@@ -174,6 +174,11 @@ public static class PkState
     public static bool RemoveSource(CancellationTokenSource cts) { lock (_sourcesLock) { return _sources.Remove(cts); } }
     public static CancellationTokenSource[] SnapshotSources() { lock (_sourcesLock) { return _sources.ToArray(); } }
     public static int SourceCount { get { lock (_sourcesLock) { return _sources.Count; } } }
+
+    // Get-PkCommandKind's answers for this session: whether Get-Module finds a
+    // module by name, under "<PSModulePath>|<name>".
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ModuleFound =
+        new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 }
 '@ -Language CSharp
 }
@@ -3966,8 +3971,18 @@ function Get-PkCommandKind {
     if ($Fn.ModuleName -eq 'ParallelKit') { return 'Function' }
     # A module function (Get-FileHash, say) autoloads in a worker like a
     # cmdlet does - but only if the module can be found by name. One imported
-    # by path from elsewhere can't.
-    if ($null -ne (Get-Module -ListAvailable -Name $Fn.ModuleName -ErrorAction SilentlyContinue | Select-Object -First 1)) { return 'Other' }
+    # by path from elsewhere can't. Remembered for the session: on 5.1 each
+    # lookup searches all of PSModulePath (51 ms with 154 modules on it), for
+    # every Invoke-PkRunspaceJobs call. So a module installed mid-session is
+    # missed until a new window, but one put on PSModulePath, as the finding
+    # suggests, isn't: that's part of the key.
+    $key = $env:PSModulePath + '|' + $Fn.ModuleName
+    $found = $false
+    if (-not [PkState]::ModuleFound.TryGetValue($key, [ref]$found)) {
+        $found = ($null -ne (Get-Module -ListAvailable -Name $Fn.ModuleName -ErrorAction SilentlyContinue | Select-Object -First 1))
+        [PkState]::ModuleFound[$key] = $found
+    }
+    if ($found) { return 'Other' }
     return 'UnloadableModuleFunction'
 }
 
