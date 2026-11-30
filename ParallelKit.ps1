@@ -4081,7 +4081,8 @@ function Get-PkCommandVariables {
     $fillers = @('OutVariable', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'PipelineVariable',
         'SessionVariable', 'ResponseHeadersVariable', 'StatusCodeVariable', 'BindingVariable', 'Variable')
     $fillerAliases = @('ov', 'ev', 'wv', 'iv', 'pv', 'rhv', 'sv')
-    $namesFirst = $Command.GetCommandName() -in @('Set-Variable', 'New-Variable', 'sv', 'nv', 'set', 'Import-LocalizedData')
+    # Without a module prefix (Microsoft.PowerShell.Utility\Set-Variable).
+    $namesFirst = ([string]$Command.GetCommandName() -replace '^.*\\', '') -in @('Set-Variable', 'New-Variable', 'sv', 'nv', 'set', 'Import-LocalizedData')
     # Those commands' other parameters that take a value, so it isn't read as
     # the name.
     $takesValue = @('Value', 'Description', 'Option', 'Scope', 'Visibility', 'Include', 'Exclude', 'FileName', 'BaseDirectory', 'UICulture', 'SupportedCommand',
