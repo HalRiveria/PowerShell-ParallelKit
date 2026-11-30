@@ -5393,8 +5393,7 @@ if ((Get-Command Start-PkProcess).Parameters.ContainsKey('InheritStdin')) {
 }
 foreach ($k in $out.Keys) { '{0}={1}' -f $k, $out[$k] }
 '@)
-# A .cmd, since the redirect needs cmd.exe. With -InheritStdin: its own stdin
-# is the file, and the PowerShell it starts inherits that.
+# A .cmd, since it takes cmd.exe to start PowerShell with a file as its stdin.
 [System.IO.File]::WriteAllText($biBat, "@`"$selfExe`" -NoProfile -ExecutionPolicy Bypass -File `"$biScript`" -Kit `"$kitPath`" -Fallback %1 < `"$biInput`"`r`n")
 try {
     foreach ($biFallback in 0, 1) {
@@ -5422,9 +5421,8 @@ try {
 
 # A console whose input code page is UTF-8: on .NET Framework, Process.Start
 # writes a byte-order mark into a redirected stdin, which a program would read
-# as input (kept as it is: only the fallback path, on 5.1, is affected, and
-# the kit can't stop it). Read back through findstr, which prints any line it
-# gets.
+# as input. Only the fallback path on 5.1, where Process.Start takes no
+# encoding for it. Read back through findstr, which prints any line it gets.
 Reset-Harness
 $biScript = Join-Path $env:TEMP ("pk-bi-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($biScript, @'
