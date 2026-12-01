@@ -1,5 +1,5 @@
 # One stress trial, run in a fresh powershell.exe by run.ps1.
-# Runs -Rounds separate Invoke-PkRunspaceJobs calls (a new runspace pool, so
+# Runs -Rounds separate Invoke-PkRunspaceBatch calls (a new runspace pool, so
 # fresh runspaces, each round). In each round all -Workers workers wait on a
 # gate, then are released at the same instant into the -Mode body - the
 # "first cmdlet call in two fresh runspaces at once" case this was written to
@@ -120,7 +120,7 @@ try {
             }
         }.GetNewClosure()
         $crashes = [System.Collections.Generic.List[string]]::new()
-        $out = Invoke-PkRunspaceJobs -MaxParallel $Workers -JobParams $jobs -WorkerScript $worker `
+        $out = Invoke-PkRunspaceBatch -MaxConcurrent $Workers -JobParams $jobs -WorkerScript $worker `
             -PollCallback $poll -JobCrashedHandler { param($err) $crashes.Add([string]$err) }.GetNewClosure()
         if ($state.GateTimedOut) { Write-Progress2 "round $round gate-timeout" }
         foreach ($c in $crashes) { Write-Progress2 "round $round crash: $c" }

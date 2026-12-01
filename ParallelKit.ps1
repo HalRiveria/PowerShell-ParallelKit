@@ -180,7 +180,7 @@ public static class PkState
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ModuleFound =
         new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
-    // Get-PkPredefinedVariables' answer for this session.
+    // Get-PkPredefinedVariable' answer for this session.
     public static HashSet<string> PredefinedVariables = null;
 }
 '@ -Language CSharp
@@ -1081,7 +1081,7 @@ if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 13) {
     throw "ParallelKit: this PowerShell session already loaded an older version of the kit, and its compiled parts can't be swapped out. Close this window and start a new one."
 }
 
-# Set in a worker by Invoke-PkRunspaceJobs, null elsewhere: how kit
+# Set in a worker by Invoke-PkRunspaceBatch, null elsewhere: how kit
 # functions tell where they run. Defined here for strict mode.
 if (-not (Test-Path -LiteralPath 'Variable:\global:PkWorkerQueue')) { $global:PkWorkerQueue = $null }
 if (-not (Test-Path -LiteralPath 'Variable:\global:PkCancelToken')) { $global:PkCancelToken = $null }
@@ -1171,7 +1171,7 @@ function Write-PkMessage {
     Invoke-PkMessageHandler -Message $Message -Level $Level
 }
 
-function Receive-PkWorkerMessages {
+function Receive-PkWorkerMessage {
     # Main thread only: deliver everything workers have queued so far.
     param([System.Collections.Concurrent.ConcurrentQueue[object]]$Queue)
     if ($null -eq $Queue) { return }
@@ -1280,7 +1280,7 @@ function Register-PkCancellationSource {
     # .DESCRIPTION
     # Every registered source is canceled the moment an abort is detected. If an
     # abort is still in force when you register (see Reset-PkAbortState), the source
-    # is canceled right away. A -Cts passed to Invoke-PkRunspaceJobs is
+    # is canceled right away. A -Cts passed to Invoke-PkRunspaceBatch is
     # registered for you. Remove it with Unregister-PkCancellationSource when done.
     # .PARAMETER Cts
     # The source to cancel on an abort.
@@ -1578,7 +1578,7 @@ function ConvertTo-PkArgumentStringCore {
     return ($parts -join ' ')
 }
 
-function Resolve-PkArguments {
+function Resolve-PkArgumentList {
     # -Arguments as given -> the command line: a string as written, a list
     # quoted one argument per element (a [string] cast would join it with
     # spaces, or $OFS), a lone file or folder object as its full path.
@@ -1733,7 +1733,7 @@ function Start-PkProcessCore {
         [System.Management.Automation.SessionState]$CallerState
     )
     $encoding = Resolve-PkEncoding -Encoding $OutputEncoding
-    $commandLine = Resolve-PkArguments -Arguments $Arguments -FilePath $FilePath
+    $commandLine = Resolve-PkArgumentList -Arguments $Arguments -FilePath $FilePath
     # For a caller who never ran Initialize-ParallelKit. No-ops once done;
     # a failure warns once, as Initialize-ParallelKit would.
     if (-not [PkChildProcessJob]::IsInitialized) { $null = Initialize-PkChildProcessJob -Once }
@@ -1883,7 +1883,7 @@ function Stop-PkProcessTreeCore {
     # many taskkill calls as the limit needs.
     if ($MaxArgumentLength -le 0) { $MaxArgumentLength = 32000 - $TaskkillPath.Length }
     $ids = [int[]]@(foreach ($p in $viaTaskkill) { $p.Id })
-    foreach ($taskkillArgs in $(if ($ids.Count -gt 0) { Split-PkTaskkillArguments -Ids $ids -MaxLength $MaxArgumentLength })) {
+    foreach ($taskkillArgs in $(if ($ids.Count -gt 0) { Split-PkTaskkillArgumentList -Ids $ids -MaxLength $MaxArgumentLength })) {
         $psi = [System.Diagnostics.ProcessStartInfo]::new($TaskkillPath, $taskkillArgs)
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
@@ -1930,7 +1930,7 @@ function Stop-PkProcessTreeCore {
     return $killed
 }
 
-function Split-PkTaskkillArguments {
+function Split-PkTaskkillArgumentList {
     # taskkill argument lists ('/T /F /PID 1 /PID 2 ...') for these PIDs, as
     # few as fit, each at most MaxLength characters (a single PID that doesn't
     # fit still gets a list of its own). Returns a list of strings.
@@ -1952,7 +1952,7 @@ function Split-PkTaskkillArguments {
     return ,$lists
 }
 
-function Stop-PkJobProcesses {
+function Stop-PkJobProcess {
     # The dispatcher's force-stop: every running job's tree in one
     # Stop-PkProcessTree call. A custom starter's .Proc may not be a Process;
     # those are skipped. Stop-PkProcessTree passes over a program that has
@@ -1978,7 +1978,7 @@ function Get-PkJobTimeLimit {
     return $limit
 }
 
-function Get-PkJobMaxOutputChars {
+function Get-PkJobOutputLimit {
     # A job's output cap in characters: its own MaxOutputChars key if it has
     # one, else the default. 0 = no cap. Throws on a bad key, as
     # Get-PkJobTimeLimit does for TimeoutSeconds.
@@ -2058,7 +2058,7 @@ function Wait-PkProcess {
     )
     # -1 would wait until the program exits, forever if it never does.
     if ($TimeoutMs -lt 0) { throw ("Wait-PkProcess: -TimeoutMs must be 0 or more (got " + $TimeoutMs + "). It's how long to wait, in milliseconds; 0 just checks.") }
-    # Same handle wrapping as Wait-PkRunningJobs.
+    # Same handle wrapping as Wait-PkRunningJob.
     $waitHandle = [System.Threading.ManualResetEvent]::new($false)
     $origHandle = $waitHandle.SafeWaitHandle
     $waitHandle.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($Process.Handle, $false)
@@ -2070,7 +2070,7 @@ function Wait-PkProcess {
     }
 }
 
-function Wait-PkRunningJobs {
+function Wait-PkRunningJob {
     # The dispatch loop's pause: until a running program exits, the token is
     # canceled, or TimeoutMs passes. Exited programs aren't waited on: a
     # -JobPollCompleted can keep saying "not done" after the exit, and the
@@ -2388,7 +2388,7 @@ function Invoke-PkProcessDispatch {
     # abort cut short, so check Test-PkCancelRequested before anything irreversible.
     # .PARAMETER MaxConcurrent
     # How many programs run at once: an int, or a SemaphoreSlim shared by several
-    # dispatchers that must stay under one combined limit. -MaxParallel also works.
+    # dispatchers that must stay under one combined limit.
     # .PARAMETER PollCallback
     # { param($runningJobs) } run on every loop pass, with the jobs currently running.
     # -AbortPollCallback (its name before 3.0) also works.
@@ -2398,7 +2398,7 @@ function Invoke-PkProcessDispatch {
     # .PARAMETER AbortTimeoutSeconds
     # How long an abort waits for running jobs before force-stopping them
     # (default 60). A force-stopped program is killed along with anything it
-    # started. -DrainTimeoutSeconds also works.
+    # started.
     # .PARAMETER MaxQueueAhead
     # How many groups to pull ahead of the ones running (default 3).
     # .PARAMETER GroupReleaseCheck
@@ -2444,12 +2444,10 @@ function Invoke-PkProcessDispatch {
         [scriptblock]$JobAbortCleanup = $null,
         [scriptblock]$GroupCompleteCallback = $null,
         [Parameter(Mandatory)]
-        [Alias('MaxParallel')]
         $MaxConcurrent,
         [Alias('AbortPollCallback')]
         [scriptblock]$PollCallback = $null,
         [System.Threading.CancellationToken]$CancelToken,
-        [Alias('DrainTimeoutSeconds')]
         [int]$AbortTimeoutSeconds = 60,
         [int]$MaxQueueAhead = 3,
         [scriptblock]$GroupReleaseCheck = $null,
@@ -2463,7 +2461,7 @@ function Invoke-PkProcessDispatch {
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Add-PkDispatchGroupJobs, Invoke-PkProcessDispatchCore, Invoke-PkProcessBatch.
+    # variables. Same in Add-PkDispatchGroupJob, Invoke-PkProcessDispatchCore, Invoke-PkProcessBatch.
     $pkGroupProvider = $GroupProvider
     $pkJobBuilder = $JobBuilder
     $pkJobStarter = $JobStarter
@@ -2516,7 +2514,7 @@ function Invoke-PkProcessDispatch {
         $pkCallerState = $PSCmdlet.SessionState
         $pkJobStarter = {
             param($pkJob)
-            $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobMaxOutputChars -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
+            $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobOutputLimit -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
             # Start-PkProcessCore's four keys (it builds them in two places); the
             # batch's starter copies them too: a new key goes in all four.
             $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
@@ -2594,7 +2592,7 @@ function Invoke-PkProcessDispatch {
     }
 }
 
-function Add-PkDispatchGroupJobs {
+function Add-PkDispatchGroupJob {
     # Builds one group's jobs, tags them with the group and queues them;
     # returns how many. Its own function so the group's job list dies with
     # this call: in the dispatch loop's frame it kept every finished job's
@@ -2657,7 +2655,7 @@ function Invoke-PkProcessDispatchCore {
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Add-PkDispatchGroupJobs, Invoke-PkProcessDispatch, Invoke-PkProcessBatch.
+    # variables. Same in Add-PkDispatchGroupJob, Invoke-PkProcessDispatch, Invoke-PkProcessBatch.
     $pkGroupProvider = $GroupProvider
     $pkJobBuilder = $JobBuilder
     $pkJobStarter = $JobStarter
@@ -2739,7 +2737,7 @@ function Invoke-PkProcessDispatchCore {
             # A fresh key per group, not the group value: two groups that
             # compare equal (the same folder name) mustn't share a job count.
             $pkGroupKey = [object]::new()
-            $pkJobCount = Add-PkDispatchGroupJobs -JobBuilder $pkJobBuilder -GroupInfo $pkGroupInfo -GroupKey $pkGroupKey -Pending $pkPending -CallbackContext $pkCallbackContext
+            $pkJobCount = Add-PkDispatchGroupJob -JobBuilder $pkJobBuilder -GroupInfo $pkGroupInfo -GroupKey $pkGroupKey -Pending $pkPending -CallbackContext $pkCallbackContext
             $pkState = @{ GroupInfo = $pkGroupInfo; Outstanding = $pkJobCount; Completed = $false }
             $pkGroupStates[$pkGroupKey] = $pkState
             $pkActiveGroupCount++
@@ -2895,7 +2893,7 @@ function Invoke-PkProcessDispatchCore {
         $pkAnyFinished = ($pkStillRunning.Count -lt $pkRunning.Count)
         $pkRunning = $pkStillRunning
 
-        if ($pkIsSharedBudget -or -not $pkAnyFinished) { Wait-PkRunningJobs -Jobs $pkRunning -CancelToken $pkCancelToken -TimeoutMs 50 }
+        if ($pkIsSharedBudget -or -not $pkAnyFinished) { Wait-PkRunningJob -Jobs $pkRunning -CancelToken $pkCancelToken -TimeoutMs 50 }
     }
 
     if ($pkCancelToken.IsCancellationRequested -and $pkRunning.Count -gt 0) {
@@ -3022,7 +3020,7 @@ function Invoke-PkProcessDispatchCore {
         if ($pkRunning.Count -gt 0) {
             $pkDispatchResult.ForceKilledCount = $pkRunning.Count
             Write-PkMessage ("ProcessDispatch: force-stopping " + $pkRunning.Count + " job(s)" + (Get-PkForceStopReason -TimeoutSeconds $pkAbortTimeoutSeconds) + ".") -Level Warn
-            Stop-PkJobProcesses -Jobs $pkRunning
+            Stop-PkJobProcess -Jobs $pkRunning
             foreach ($pkJob in $pkRunning) {
                 try { if ($pkJob['Proc']) { $null = $pkJob['Proc'].WaitForExit(5000) } } catch { }   # a custom starter's .Proc may not be a Process; the kill above already ran
                 try { $null = Invoke-PkCallback -PkCallback $pkJobAbortCleanup -PkArgs @(,$pkJob) -PkName '-JobAbortCleanup' -PkContext $pkCallbackContext } catch { }   # one job's failed cleanup mustn't skip the others'
@@ -3043,7 +3041,7 @@ function Invoke-PkProcessDispatchCore {
             $pkTearDown = [System.Collections.Generic.List[hashtable]]::new()
             foreach ($pkJob in $pkRunning) { if (-not $pkJob['SlotReleased']) { $pkTearDown.Add($pkJob) } }
             if ($null -ne $pkStarting -and -not $pkTearDown.Contains($pkStarting)) { $pkTearDown.Add($pkStarting) }
-            Stop-PkJobProcesses -Jobs $pkTearDown
+            Stop-PkJobProcess -Jobs $pkTearDown
             foreach ($pkJob in $pkTearDown) {
                 try { if ($pkJob['Proc']) { $null = $pkJob['Proc'].WaitForExit(5000) } } catch { }   # a custom starter's .Proc may not be a Process; the kill above already ran
                 if (-not [object]::ReferenceEquals($pkJob, $pkFinalizing)) {
@@ -3140,13 +3138,12 @@ function Invoke-PkProcessBatch {
     # .PARAMETER Commands
     # The command hashtables. $null or empty returns no results.
     # .PARAMETER MaxConcurrent
-    # How many programs run at once (default 4). -MaxParallel also works.
+    # How many programs run at once (default 4).
     # .PARAMETER OnComplete
     # { param($command, $result) } run on the main thread as each program finishes.
     # Not called for one that couldn't start or was stopped by an abort.
     # .PARAMETER AbortTimeoutSeconds
     # How long an abort waits for running programs before killing them (default 60).
-    # -DrainTimeoutSeconds also works.
     # .PARAMETER TimeoutSeconds
     # Kill a program still running after this long (default 0, no limit). Its
     # result has TimedOut = $true.
@@ -3184,10 +3181,8 @@ function Invoke-PkProcessBatch {
         [AllowNull()]
         [AllowEmptyCollection()]
         [hashtable[]]$Commands,
-        [Alias('MaxParallel')]
         [int]$MaxConcurrent = 4,
         [scriptblock]$OnComplete = $null,
-        [Alias('DrainTimeoutSeconds')]
         [int]$AbortTimeoutSeconds = 60,
         [double]$TimeoutSeconds = 0,
         $OutputEncoding = $null,
@@ -3200,7 +3195,7 @@ function Invoke-PkProcessBatch {
     )
     # pk-prefixed, parameters included: inside a worker runspace the kit isn't
     # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Add-PkDispatchGroupJobs, Invoke-PkProcessDispatch, Invoke-PkProcessDispatchCore.
+    # variables. Same in Add-PkDispatchGroupJob, Invoke-PkProcessDispatch, Invoke-PkProcessDispatchCore.
     $pkCommands = $Commands
     $pkMaxConcurrent = $MaxConcurrent
     $pkOnComplete = $OnComplete
@@ -3240,7 +3235,7 @@ function Invoke-PkProcessBatch {
     $pkNewBatchResult = ${function:New-PkBatchResult}
     $pkStartProcessCore = ${function:Start-PkProcessCore}
     $pkGetJobTimeLimit = ${function:Get-PkJobTimeLimit}
-    $pkGetJobMaxOutputChars = ${function:Get-PkJobMaxOutputChars}
+    $pkGetJobOutputLimit = ${function:Get-PkJobOutputLimit}
     $pkGetJobSwitch = ${function:Get-PkJobSwitch}
     $pkGetStartFailureCause = ${function:Get-PkStartFailureCause}
     $pkWriteCallbackLoopWarning = ${function:Write-PkCallbackLoopWarning}
@@ -3285,7 +3280,7 @@ function Invoke-PkProcessBatch {
             # starter below, so the command would get no result.
             try {
                 $null = & $pkGetJobTimeLimit -Job $pkC
-                $pkCap = & $pkGetJobMaxOutputChars -Job $pkC -DefaultMaxOutputChars $pkMaxOutputChars
+                $pkCap = & $pkGetJobOutputLimit -Job $pkC -DefaultMaxOutputChars $pkMaxOutputChars
                 $pkStdin = & $pkGetJobSwitch -Job $pkC -Key 'InheritStdin' -Default $pkInheritStdin
                 $pkKillTree = & $pkGetJobSwitch -Job $pkC -Key 'KillTreeOnExit' -Default $pkKillTreeOnExit
             } catch {
@@ -3356,12 +3351,12 @@ function Invoke-PkProcessBatch {
 #  Runspace jobs - run PowerShell worker scripts in parallel
 # ==============================================================================
 
-function Get-PkWorkerSafeFunctionNames {
+function Get-PkWorkerSafeFunctionName {
     # Kit functions every worker runspace gets automatically.
-    return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArguments', 'Stop-PkJobProcesses', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
-             'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJobs', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
+    return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArgumentList', 'Stop-PkJobProcess', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
+             'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJob', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
              'Invoke-PkProcessDispatch', 'Invoke-PkProcessDispatchCore', 'Invoke-PkProcessBatch',
-             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobMaxOutputChars', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJobs', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArguments', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
+             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
 }
 
 function Get-PkHandlerParamCount {
@@ -3406,7 +3401,7 @@ function Add-PkCrashedJob {
     }
 }
 
-function Add-PkJobErrors {
+function Add-PkJobError {
     # A finished worker's non-terminating errors: print each and record it
     # with its job. Shared by the main loop and the abort drain. Called for a
     # crashed worker too: its error stream holds only the errors before the
@@ -3423,7 +3418,7 @@ function Add-PkJobErrors {
     }
 }
 
-function Receive-PkCompletedHandles {
+function Receive-PkCompletedHandle {
     param(
         [System.Collections.Generic.List[hashtable]]$Handles,
         [scriptblock]$ResultHandler,
@@ -3438,9 +3433,9 @@ function Receive-PkCompletedHandles {
             $pkCrash = $null
             try {
                 try { $pkWorkerOutput = $h.PS.EndInvoke($h.Handle) } catch { $pkCrash = $_ }
-                # Same as Invoke-PkRunspaceJobs' main loop: its errors, then the
+                # Same as Invoke-PkRunspaceBatch' main loop: its errors, then the
                 # crash, in the order they happened.
-                Add-PkJobErrors -PkOutcome $Outcome -PkJob $h['Job'] -PkErrors $h.PS.Streams.Error
+                Add-PkJobError -PkOutcome $Outcome -PkJob $h['Job'] -PkErrors $h.PS.Streams.Error
                 if ($null -ne $pkCrash) {
                     Add-PkCrashedJob -PkOutcome $Outcome -PkJob $h['Job'] -PkError $pkCrash -PkHandler $JobCrashedHandler -PkWhen " during abort drain" -PkCallbackContext $CallbackContext
                 }
@@ -3495,15 +3490,15 @@ function Invoke-PkGracefulDrain {
     if ($AbortWaitMessage -ne "") { Invoke-PkMessageHandler -Message $AbortWaitMessage -Level Warn }
 
     while ($localHandles.Count -gt 0 -and -not [PkConsoleCtrl]::IsCloseEvent -and -not [PkConsoleCtrl]::SkipDrain -and $abortDeadline.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-        $localHandles = Receive-PkCompletedHandles -Handles $localHandles -ResultHandler $ResultHandler -Outcome $Outcome -JobCrashedHandler $JobCrashedHandler -CallbackContext $CallbackContext
-        Receive-PkWorkerMessages -Queue $MessageQueue
+        $localHandles = Receive-PkCompletedHandle -Handles $localHandles -ResultHandler $ResultHandler -Outcome $Outcome -JobCrashedHandler $JobCrashedHandler -CallbackContext $CallbackContext
+        Receive-PkWorkerMessage -Queue $MessageQueue
         if ($localHandles.Count -gt 0) { [System.Threading.Thread]::Sleep(250) }
     }
 
     # One final pass before declaring anything force-stopped.
     if ($localHandles.Count -gt 0) {
-        $localHandles = Receive-PkCompletedHandles -Handles $localHandles -ResultHandler $ResultHandler -Outcome $Outcome -JobCrashedHandler $JobCrashedHandler -CallbackContext $CallbackContext
-        Receive-PkWorkerMessages -Queue $MessageQueue
+        $localHandles = Receive-PkCompletedHandle -Handles $localHandles -ResultHandler $ResultHandler -Outcome $Outcome -JobCrashedHandler $JobCrashedHandler -CallbackContext $CallbackContext
+        Receive-PkWorkerMessage -Queue $MessageQueue
     }
 
     if ($localHandles.Count -gt 0) {
@@ -3516,12 +3511,12 @@ function Invoke-PkGracefulDrain {
         }
     }
 
-    Receive-PkWorkerMessages -Queue $MessageQueue
+    Receive-PkWorkerMessage -Queue $MessageQueue
 
     return @{ ForceStoppedCount = $forceStoppedCount }
 }
 
-function Invoke-PkRunspaceJobs {
+function Invoke-PkRunspaceBatch {
     # .SYNOPSIS
     # Runs a PowerShell scriptblock once per job, a limited number at a time, each in
     # its own runspace.
@@ -3551,8 +3546,8 @@ function Invoke-PkRunspaceJobs {
     # it outputs is ignored, with a warning.
     # .PARAMETER SharedFunctionNames
     # Your functions the worker calls.
-    # .PARAMETER MaxParallel
-    # How many workers run at once. -MaxConcurrent also works.
+    # .PARAMETER MaxConcurrent
+    # How many workers run at once.
     # .PARAMETER Cts
     # Your own CancellationTokenSource for the run; an abort cancels it too.
     # So does any exit that leaves workers running (one of your callbacks
@@ -3567,9 +3562,9 @@ function Invoke-PkRunspaceJobs {
     # of param() if you don't need it. The worker's own error is
     # $errorRecord.Exception.InnerException. If the handler throws, that's reported
     # as a message and the run carries on.
-    # .PARAMETER DrainTimeoutSeconds
+    # .PARAMETER AbortTimeoutSeconds
     # How long an abort waits for running workers before force-stopping them
-    # (default 60). -AbortTimeoutSeconds also works.
+    # (default 60).
     # .PARAMETER AbortWaitMessage
     # The message shown while an abort waits; '' for none.
     # .PARAMETER CheckWorkerSafety
@@ -3581,7 +3576,7 @@ function Invoke-PkRunspaceJobs {
     # (one @{ Job; Error } entry per worker that threw) and Errors (one
     # @{ Job; Error } entry per non-terminating error a worker wrote).
     # .EXAMPLE
-    # Invoke-PkRunspaceJobs -MaxParallel 4 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param($Id) $Id * 2 } -ResultHandler { param($r) Write-Host $r }
+    # Invoke-PkRunspaceBatch -MaxConcurrent 4 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param($Id) $Id * 2 } -ResultHandler { param($r) Write-Host $r }
     param(
         [Parameter(Mandatory)]
         [scriptblock]$WorkerScript,
@@ -3589,14 +3584,12 @@ function Invoke-PkRunspaceJobs {
         [scriptblock]$NextJobProvider = $null,
         [string[]]$SharedFunctionNames = @(),
         [Parameter(Mandatory)]
-        [Alias('MaxConcurrent')]
-        [int]$MaxParallel,
+        [int]$MaxConcurrent,
         [System.Threading.CancellationTokenSource]$Cts = $null,
         [scriptblock]$ResultHandler = $null,
         [scriptblock]$PollCallback = $null,
         [scriptblock]$JobCrashedHandler = $null,
-        [Alias('AbortTimeoutSeconds')]
-        [int]$DrainTimeoutSeconds = 60,
+        [int]$AbortTimeoutSeconds = 60,
         [string]$AbortWaitMessage,
         [switch]$CheckWorkerSafety
     )
@@ -3604,14 +3597,14 @@ function Invoke-PkRunspaceJobs {
     $checkSafety = (-not $PSBoundParameters.ContainsKey('CheckWorkerSafety')) -or $CheckWorkerSafety.IsPresent
 
     if ($null -eq $JobParams -and $null -eq $NextJobProvider) {
-        throw "Invoke-PkRunspaceJobs: must supply either -JobParams or -NextJobProvider."
+        throw "Invoke-PkRunspaceBatch: must supply either -JobParams or -NextJobProvider."
     }
     if ($null -ne $JobParams -and $null -ne $NextJobProvider) {
-        throw "Invoke-PkRunspaceJobs: supply only one of -JobParams or -NextJobProvider, not both."
+        throw "Invoke-PkRunspaceBatch: supply only one of -JobParams or -NextJobProvider, not both."
     }
-    if ($MaxParallel -lt 1) { throw "Invoke-PkRunspaceJobs: -MaxParallel must be at least 1." }
-    if ($DrainTimeoutSeconds -lt 0) {
-        throw ("Invoke-PkRunspaceJobs: -DrainTimeoutSeconds must be 0 or more (got " + $DrainTimeoutSeconds + "). It's how long an abort waits for running workers before force-stopping them; 0 doesn't wait.")
+    if ($MaxConcurrent -lt 1) { throw "Invoke-PkRunspaceBatch: -MaxConcurrent must be at least 1." }
+    if ($AbortTimeoutSeconds -lt 0) {
+        throw ("Invoke-PkRunspaceBatch: -AbortTimeoutSeconds must be 0 or more (got " + $AbortTimeoutSeconds + "). It's how long an abort waits for running workers before force-stopping them; 0 doesn't wait.")
     }
 
     # A List, an array or a single hashtable: a one-job list built with
@@ -3623,7 +3616,7 @@ function Invoke-PkRunspaceJobs {
         } else {
             foreach ($jobEntry in $JobParams) {
                 if ($jobEntry -isnot [hashtable]) {
-                    throw ("Invoke-PkRunspaceJobs: -JobParams entry " + $normalizedJobs.Count + " is not a hashtable. Each job must be a hashtable of the worker's parameters.")
+                    throw ("Invoke-PkRunspaceBatch: -JobParams entry " + $normalizedJobs.Count + " is not a hashtable. Each job must be a hashtable of the worker's parameters.")
                 }
                 $normalizedJobs.Add($jobEntry)
             }
@@ -3638,7 +3631,7 @@ function Invoke-PkRunspaceJobs {
         $safetyFindings = Test-PkWorkerSafetyCore -WorkerScript $WorkerScript -SharedFunctionNames $SharedFunctionNames -SessionState $PSCmdlet.SessionState
         if ($safetyFindings.Count -gt 0) {
             $safetyLines = foreach ($f in $safetyFindings) { "  " + $f.Text }
-            throw ("Invoke-PkRunspaceJobs: worker code breaks the worker-safety rules (see README.md):`r`n" + ($safetyLines -join "`r`n"))
+            throw ("Invoke-PkRunspaceBatch: worker code breaks the worker-safety rules (see README.md):`r`n" + ($safetyLines -join "`r`n"))
         }
     }
 
@@ -3681,14 +3674,14 @@ function Invoke-PkRunspaceJobs {
         for ($jobIndex = 0; $jobIndex -lt $JobParams.Count; $jobIndex++) {
             foreach ($key in $JobParams[$jobIndex].Keys) {
                 if (-not $declaredParams.Contains([string]$key)) {
-                    throw ("Invoke-PkRunspaceJobs: job " + $jobIndex + " supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it. Nothing was started.")
+                    throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it. Nothing was started.")
                 }
             }
             # -contains, not ContainsKey: case-insensitive like binding, even
             # for a case-sensitive [hashtable]::new() job.
             foreach ($mandatoryParam in $mandatoryParams) {
                 if (@($JobParams[$jobIndex].Keys) -notcontains $mandatoryParam) {
-                    throw ("Invoke-PkRunspaceJobs: job " + $jobIndex + " doesn't supply '" + $mandatoryParam + "', which -WorkerScript's param() block makes mandatory. Nothing was started.")
+                    throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " doesn't supply '" + $mandatoryParam + "', which -WorkerScript's param() block makes mandatory. Nothing was started.")
                 }
             }
             if ($checkSafety) {
@@ -3707,7 +3700,7 @@ function Invoke-PkRunspaceJobs {
     $scanExhausted  = $false
     # Invoke-PkCallback's -PkContext: callbacks that used continue/break are
     # warned about once each, under this prefix.
-    $pkCallbackContext = @{ Prefix = 'Invoke-PkRunspaceJobs: '; Warned = @{} }
+    $pkCallbackContext = @{ Prefix = 'Invoke-PkRunspaceBatch: '; Warned = @{} }
 
     try {
         if ($null -eq $Cts) {
@@ -3724,19 +3717,19 @@ function Invoke-PkRunspaceJobs {
 
         $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
         $allShared = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($n in (Get-PkWorkerSafeFunctionNames)) { $null = $allShared.Add($n) }
+        foreach ($n in (Get-PkWorkerSafeFunctionName)) { $null = $allShared.Add($n) }
         foreach ($n in $SharedFunctionNames)            { $null = $allShared.Add($n) }
         # The kit's worker functions come from this module; yours from where
         # you called this (a script's own functions, functions inside a
         # function, a module's private ones).
-        $kitWorkerNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-PkWorkerSafeFunctionNames), [System.StringComparer]::OrdinalIgnoreCase)
+        $kitWorkerNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-PkWorkerSafeFunctionName), [System.StringComparer]::OrdinalIgnoreCase)
         $callerFns = Get-PkCallerFunction -SessionState $PSCmdlet.SessionState -Name @($allShared | Where-Object { -not $kitWorkerNames.Contains($_) })
         foreach ($sharedFn in $allShared) {
             $fnInfo = $null
             if ($kitWorkerNames.Contains($sharedFn)) { $fnInfo = Get-Item -LiteralPath ("Function:\" + $sharedFn) -ErrorAction SilentlyContinue }
             else { $fnInfo = $callerFns[$sharedFn] }
             if ($null -eq $fnInfo) {
-                throw ("Invoke-PkRunspaceJobs: -SharedFunctionNames entry '" + $sharedFn + "' does not resolve to a defined function - check for a typo, or that the file defining it was dot-sourced before this call.")
+                throw ("Invoke-PkRunspaceBatch: -SharedFunctionNames entry '" + $sharedFn + "' does not resolve to a defined function - check for a typo, or that the file defining it was dot-sourced before this call.")
             }
             $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($sharedFn, $fnInfo.Definition))
         }
@@ -3745,7 +3738,7 @@ function Invoke-PkRunspaceJobs {
         $iss.Variables.Add([System.Management.Automation.Runspaces.SessionStateVariableEntry]::new('PkWorkerQueue', $messageQueue, 'ParallelKit worker message queue'))
         $iss.Variables.Add([System.Management.Automation.Runspaces.SessionStateVariableEntry]::new('PkCancelToken', $Cts.Token, 'ParallelKit run cancellation token'))
 
-        $pool = [RunspaceFactory]::CreateRunspacePool(1, $MaxParallel, $iss, $Host)
+        $pool = [RunspaceFactory]::CreateRunspacePool(1, $MaxConcurrent, $iss, $Host)
         $pool.Open()
 
         # Each job starts in the caller's current location: the real folder,
@@ -3763,7 +3756,7 @@ function Invoke-PkRunspaceJobs {
 
         while ((-not $scanExhausted -or $handles.Count -gt 0) -and -not $Cts.Token.IsCancellationRequested) {
 
-            while (-not $scanExhausted -and $handles.Count -lt $MaxParallel -and -not $Cts.Token.IsCancellationRequested) {
+            while (-not $scanExhausted -and $handles.Count -lt $MaxConcurrent -and -not $Cts.Token.IsCancellationRequested) {
                 if ($null -ne $JobParams) {
                     if ($fixedListIndex -lt $JobParams.Count) {
                         $nextJob = $JobParams[$fixedListIndex]
@@ -3791,19 +3784,19 @@ function Invoke-PkRunspaceJobs {
                         if ($rawIndex -ne $jobIndex -and $null -ne $rawItems[$rawIndex]) { $strayCount++ }
                     }
                     if ($strayCount -gt 0) {
-                        Invoke-PkMessageHandler -Level Warn -Message ("Invoke-PkRunspaceJobs: -NextJobProvider output " + $strayCount + " value(s) besides its job hashtable or `$null - ignored. Output only the next job, or `$null when there are no more (`$null = ... discards a value you don't want).")
+                        Invoke-PkMessageHandler -Level Warn -Message ("Invoke-PkRunspaceBatch: -NextJobProvider output " + $strayCount + " value(s) besides its job hashtable or `$null - ignored. Output only the next job, or `$null when there are no more (`$null = ... discards a value you don't want).")
                     }
                 }
                 if ($null -eq $nextJob) { $scanExhausted = $true; break }
 
                 foreach ($key in $nextJob.Keys) {
                     if (-not $declaredParams.Contains([string]$key)) {
-                        throw ("Invoke-PkRunspaceJobs: a job supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it.")
+                        throw ("Invoke-PkRunspaceBatch: a job supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it.")
                     }
                 }
                 foreach ($mandatoryParam in $mandatoryParams) {
                     if (@($nextJob.Keys) -notcontains $mandatoryParam) {   # case-insensitive, as for -JobParams above
-                        throw ("Invoke-PkRunspaceJobs: a job from -NextJobProvider doesn't supply '" + $mandatoryParam + "', which -WorkerScript's param() block makes mandatory.")
+                        throw ("Invoke-PkRunspaceBatch: a job from -NextJobProvider doesn't supply '" + $mandatoryParam + "', which -WorkerScript's param() block makes mandatory.")
                     }
                 }
                 if ($checkSafety -and $null -eq $JobParams) {
@@ -3827,7 +3820,7 @@ function Invoke-PkRunspaceJobs {
             }
 
             $null = Test-PkAbortSignal
-            Receive-PkWorkerMessages -Queue $messageQueue
+            Receive-PkWorkerMessage -Queue $messageQueue
             if ($null -ne $PollCallback) { $null = Invoke-PkCallback -PkCallback $PollCallback -PkName '-PollCallback' -PkContext $pkCallbackContext }
 
             $stillPending = [System.Collections.Generic.List[hashtable]]::new()
@@ -3837,9 +3830,9 @@ function Invoke-PkRunspaceJobs {
                     $pkCrash = $null
                     try {
                         try { $pkWorkerOutput = $h.PS.EndInvoke($h.Handle) } catch { $pkCrash = $_ }
-                        # Same as Receive-PkCompletedHandles: its errors, then
+                        # Same as Receive-PkCompletedHandle: its errors, then
                         # the crash, in the order they happened.
-                        Add-PkJobErrors -PkOutcome $outcome -PkJob $h['Job'] -PkErrors $h.PS.Streams.Error
+                        Add-PkJobError -PkOutcome $outcome -PkJob $h['Job'] -PkErrors $h.PS.Streams.Error
                         if ($null -ne $pkCrash) {
                             # The worker itself threw - there is no result, so
                             # -ResultHandler is never called for this job.
@@ -3861,7 +3854,7 @@ function Invoke-PkRunspaceJobs {
                 }
             }
             $handles = $stillPending
-            if ($handles.Count -gt 0 -and ($scanExhausted -or $handles.Count -ge $MaxParallel)) {
+            if ($handles.Count -gt 0 -and ($scanExhausted -or $handles.Count -ge $MaxConcurrent)) {
                 # Until a worker finishes or the token is canceled. The 100 ms cap
                 # keeps worker messages, -PollCallback and the abort flag moving.
                 # WaitAny holds 63 handles at most on an STA thread, one of them the
@@ -3877,14 +3870,14 @@ function Invoke-PkRunspaceJobs {
         }
 
         if ($Cts.Token.IsCancellationRequested) {
-            $drainArgs = @{ Handles = $handles; ResultHandler = $ResultHandler; MessageQueue = $messageQueue; TimeoutSeconds = $DrainTimeoutSeconds; Outcome = $outcome; JobCrashedHandler = $JobCrashedHandler; CallbackContext = $pkCallbackContext }
+            $drainArgs = @{ Handles = $handles; ResultHandler = $ResultHandler; MessageQueue = $messageQueue; TimeoutSeconds = $AbortTimeoutSeconds; Outcome = $outcome; JobCrashedHandler = $JobCrashedHandler; CallbackContext = $pkCallbackContext }
             if ($PSBoundParameters.ContainsKey('AbortWaitMessage')) { $drainArgs.AbortWaitMessage = $AbortWaitMessage }
             $drainResult = Invoke-PkGracefulDrain @drainArgs
             $outcome.ForceStoppedCount = $drainResult.ForceStoppedCount
             $outcome.Aborted = $true
         }
 
-        Receive-PkWorkerMessages -Queue $messageQueue
+        Receive-PkWorkerMessage -Queue $messageQueue
         if ($null -ne $PollCallback) { $null = Invoke-PkCallback -PkCallback $PollCallback -PkName '-PollCallback' -PkContext $pkCallbackContext }
     } finally {
         # Best-effort teardown; whatever exception is already in flight is the one to surface.
@@ -3907,7 +3900,7 @@ function Invoke-PkRunspaceJobs {
             }
             else               { try { $pool.Dispose() } catch { } }   # teardown only; the exception in flight, if any, is the one to surface
         }
-        if ($null -ne $messageQueue) { try { Receive-PkWorkerMessages -Queue $messageQueue } catch { } }   # last messages are best effort; the exception in flight, if any, is the one to surface
+        if ($null -ne $messageQueue) { try { Receive-PkWorkerMessage -Queue $messageQueue } catch { } }   # last messages are best effort; the exception in flight, if any, is the one to surface
         if ($null -ne $ownCts) {
             Unregister-PkCancellationSource -Cts $ownCts
             $ownCts.Dispose()
@@ -3978,7 +3971,7 @@ function Get-PkCommandKind {
     # autoload), or 'Other' (cmdlet, program, autoloadable module function,
     # or unknown). Uses the Alias: and Function: drives, not Get-Command,
     # which searches every module on $env:PSModulePath for a name that
-    # doesn't resolve, on every Invoke-PkRunspaceJobs call.
+    # doesn't resolve, on every Invoke-PkRunspaceBatch call.
     param([System.Management.Automation.FunctionInfo]$Fn)
     if ($null -eq $Fn) { return 'Other' }
     if ([string]::IsNullOrEmpty($Fn.ModuleName)) { return 'Function' }
@@ -3989,7 +3982,7 @@ function Get-PkCommandKind {
     # cmdlet does - but only if the module can be found by name. One imported
     # by path from elsewhere can't. Remembered for the session: on 5.1 each
     # lookup searches all of PSModulePath (51 ms with 154 modules on it), for
-    # every Invoke-PkRunspaceJobs call. So a module installed mid-session is
+    # every Invoke-PkRunspaceBatch call. So a module installed mid-session is
     # missed until a new window, but one put on PSModulePath, as the finding
     # suggests, isn't: that's part of the key.
     $key = $env:PSModulePath + '|' + $Fn.ModuleName
@@ -4055,13 +4048,13 @@ function Test-PkHoldsScriptBlock {
 }
 
 function Get-PkScriptBlockJobMessage {
-    # Shared by the fixed-list and -NextJobProvider checks in Invoke-PkRunspaceJobs.
+    # Shared by the fixed-list and -NextJobProvider checks in Invoke-PkRunspaceBatch.
     param([string]$Job, [string]$Key)
-    return ("Invoke-PkRunspaceJobs: " + $Job + " passes a scriptblock in '" + $Key + "'. A scriptblock made on the main thread and run in a worker can corrupt, crash or hang the run. " +
+    return ("Invoke-PkRunspaceBatch: " + $Job + " passes a scriptblock in '" + $Key + "'. A scriptblock made on the main thread and run in a worker can corrupt, crash or hang the run. " +
         "Pass its text instead (`$sb.ToString()) and rebuild it in the worker with [scriptblock]::Create(`$text), or pass -CheckWorkerSafety:`$false to skip this check.")
 }
 
-function Get-PkPredefinedVariables {
+function Get-PkPredefinedVariable {
     # The names a worker can read without declaring them: what a fresh
     # runspace has, what PowerShell makes on demand, and the kit's own worker
     # globals. Read once per session.
@@ -4087,7 +4080,7 @@ function Get-PkPredefinedVariables {
     return ,$known
 }
 
-function Get-PkCommandVariables {
+function Get-PkCommandVariable {
     # The variables a command assigns by name, where the name is written out:
     # -OutVariable x and the like, Set-Variable x, Import-LocalizedData x.
     param([System.Management.Automation.Language.CommandAst]$Command)
@@ -4128,7 +4121,7 @@ function Get-PkCommandVariables {
     }
 }
 
-function Get-PkUndeclaredVariables {
+function Get-PkUndeclaredVariable {
     # The variable reads in a worker's code whose variable it never declares
     # or assigns, anywhere in it (order is ignored), as VariableExpressionAsts.
     # Left out: $global: and drive-qualified ones.
@@ -4145,7 +4138,7 @@ function Get-PkUndeclaredVariables {
             'DataStatementAst'        { if ($node.Variable) { $null = $declared.Add($node.Variable) } }
             'UnaryExpressionAst'      { if ([string]$node.TokenKind -match '^(Prefix|Postfix)?(PlusPlus|MinusMinus)$') { $targets.Push($node.Child) } }
             'ConvertExpressionAst'    { if ($node.Type.TypeName.FullName -eq 'ref') { $targets.Push($node.Child) } }
-            'CommandAst'              { foreach ($name in (Get-PkCommandVariables -Command $node)) { $null = $declared.Add($name) } }
+            'CommandAst'              { foreach ($name in (Get-PkCommandVariable -Command $node)) { $null = $declared.Add($name) } }
         }
         # An assignment's target, unwrapped: [int]$x, ($x) and $x, $y. Not
         # $x.Key or $x[0], which read $x.
@@ -4159,7 +4152,7 @@ function Get-PkUndeclaredVariables {
             elseif ($target -is [System.Management.Automation.Language.ParenExpressionAst]) { $targets.Push($target.Pipeline) }
         }
     }
-    $predefined = Get-PkPredefinedVariables
+    $predefined = Get-PkPredefinedVariable
     foreach ($read in $reads) {
         $path = $read.VariablePath
         if ($path.IsDriveQualified -or $path.IsGlobal -or $path.UserPath -like 'variable:*') { continue }   # PowerShell doesn't count Variable: as a drive there
@@ -4186,7 +4179,7 @@ function Test-PkWorkerSafety {
     # .SYNOPSIS
     # Checks worker code against the worker rules without running it.
     # .DESCRIPTION
-    # Invoke-PkRunspaceJobs runs this check itself; call it directly from your own
+    # Invoke-PkRunspaceBatch runs this check itself; call it directly from your own
     # tests. Each finding has a Rule:
     #   MissingFunction  the worker calls a function of yours that isn't shared
     #   ScriptVariable   a shared function, or a nested block or function in the
@@ -4208,7 +4201,7 @@ function Test-PkWorkerSafety {
     # and Text.
 
     # Scriptblocks handed to a worker as job values are refused separately,
-    # by Invoke-PkRunspaceJobs (see Get-PkScriptBlockJobKey).
+    # by Invoke-PkRunspaceBatch (see Get-PkScriptBlockJobKey).
     param(
         [Parameter(Mandatory)]
         [scriptblock]$WorkerScript,
@@ -4220,7 +4213,7 @@ function Test-PkWorkerSafety {
 
 function Test-PkWorkerSafetyCore {
     # Test-PkWorkerSafety's body. -SessionState is the caller's, for finding
-    # their functions (Invoke-PkRunspaceJobs passes its own caller's).
+    # their functions (Invoke-PkRunspaceBatch passes its own caller's).
     param(
         [Parameter(Mandatory)][scriptblock]$WorkerScript,
         [string[]]$SharedFunctionNames = @(),
@@ -4228,7 +4221,7 @@ function Test-PkWorkerSafetyCore {
     )
 
     $findings = [System.Collections.Generic.List[object]]::new()
-    $kitNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-PkWorkerSafeFunctionNames), [System.StringComparer]::OrdinalIgnoreCase)
+    $kitNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-PkWorkerSafeFunctionName), [System.StringComparer]::OrdinalIgnoreCase)
     $listed   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($n in $kitNames)            { $null = $listed.Add($n) }
     foreach ($n in $SharedFunctionNames) { $null = $listed.Add($n) }
@@ -4314,7 +4307,7 @@ function Test-PkWorkerSafetyCore {
             $closureNote = ""
             if ($null -ne $WorkerScript.Module -and $WorkerScript.Module.Name -like '__DynamicModule_*') { $closureNote = ".GetNewClosure() doesn't carry variables into a worker: " }
             $seenNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            foreach ($ref in (Get-PkUndeclaredVariables -Ast $ast)) {
+            foreach ($ref in (Get-PkUndeclaredVariable -Ast $ast)) {
                 if ($seenRefs.Contains($ref.Extent.StartOffset)) { continue }
                 if ($ref.Extent.StartScriptPosition.Line -match '#\s*pk:ignore') { continue }
                 if (-not $seenNames.Add($ref.VariablePath.UserPath)) { continue }
@@ -4382,6 +4375,6 @@ Export-ModuleMember -Function @(
     'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',
     'Get-PkAbortTriggerLabel', 'Invoke-PkRun', 'ConvertTo-PkArgumentString', 'Start-PkProcess', 'Stop-PkProcessTree',
     'Wait-PkProcess', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout', 'Invoke-PkProcessDispatch', 'Invoke-PkProcessBatch',
-    'Invoke-PkRunspaceJobs', 'Test-PkWorkerSafety')
+    'Invoke-PkRunspaceBatch', 'Test-PkWorkerSafety')
 
 } | Import-Module -Global
