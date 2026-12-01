@@ -38,7 +38,10 @@ if ($AsModule) {
     $kitPath = Join-Path $moduleDir 'load.ps1'
     # This version: another may be installed.
     [System.IO.File]::WriteAllText($kitPath, 'Import-Module ParallelKit -RequiredVersion ' + $moduleVersion + "`r`n")
-    $env:PSModulePath = (Join-Path $moduleDir 'mods') + ';' + $env:PSModulePath
+    # Both put back at the end, for a run in a window that stays open.
+    $savedModulePath = $env:PSModulePath
+    $savedCachePath = $env:PSModuleAnalysisCachePath
+    $env:PSModulePath = (Join-Path $moduleDir 'mods') + ';' + $savedModulePath
     $env:PSModuleAnalysisCachePath = Join-Path $moduleDir 'ModuleAnalysisCache'
 }
 . $kitPath
@@ -6002,7 +6005,11 @@ Write-Host ""
 
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
-if ($null -ne $moduleDir) { Remove-Item -LiteralPath $moduleDir -Recurse -Force -ErrorAction SilentlyContinue }
+if ($null -ne $moduleDir) {
+    $env:PSModulePath = $savedModulePath
+    $env:PSModuleAnalysisCachePath = $savedCachePath
+    Remove-Item -LiteralPath $moduleDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "==============================================="
 $skipText = ""
