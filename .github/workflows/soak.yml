@@ -1,11 +1,11 @@
 name: Soak
 
-# The soak test, before a release only: a version PR's branch is release/X.Y.
-# Also on a pull request that changes the test or this file, and by hand. Not a
-# required check, so an ordinary pull request doesn't wait for it.
+# The soak test. It runs before a release (a version's branch is release/X.Y or
+# version/X.Y), on a pull request that changes the test or this file, and by
+# hand. Not a required check, so other pull requests don't wait for it.
 on:
   push:
-    branches: ['release/**']
+    branches: ['release/**', 'version/**']
   pull_request:
     paths:
       - 'Testing/soak/**'
@@ -16,6 +16,8 @@ permissions:
   contents: read
 
 jobs:
+  # Windows PowerShell 5.1. soak-pwsh is the same on PowerShell 7: keep the two
+  # in step.
   soak:
     name: Soak
     runs-on: windows-latest
@@ -29,6 +31,7 @@ jobs:
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Testing\soak\run.ps1
           exit $LASTEXITCODE
 
+  # PowerShell 7. Keep in step with soak.
   soak-pwsh:
     name: Soak (PowerShell 7)
     runs-on: windows-latest
