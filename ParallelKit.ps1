@@ -3224,8 +3224,9 @@ function Invoke-PkProcessBatch {
 
     $pkResults = [System.Collections.Generic.List[object]]::new()
     $pkState   = @{ Given = $false }
-    # The closures below can't see the module's private functions (a
-    # .GetNewClosure() block only sees global ones), so take these along.
+    # The closures below can't see the module's functions (a .GetNewClosure()
+    # block only sees global ones), so take these along: the public ones too,
+    # which aren't global when the kit is loaded for one module only.
     $pkNewBatchResult = ${function:New-PkBatchResult}
     $pkStartProcessCore = ${function:Start-PkProcessCore}
     $pkGetJobTimeLimit = ${function:Get-PkJobTimeLimit}
@@ -3233,6 +3234,8 @@ function Invoke-PkProcessBatch {
     $pkGetJobSwitch = ${function:Get-PkJobSwitch}
     $pkGetStartFailureCause = ${function:Get-PkStartFailureCause}
     $pkWriteCallbackLoopWarning = ${function:Write-PkCallbackLoopWarning}
+    $pkWriteMessage = ${function:Write-PkMessage}
+    $pkCompleteProcess = ${function:Complete-PkProcess}
     # Invoke-PkCallback's -PkContext: callbacks that used continue/break are
     # warned about once each, under this prefix.
     $pkCallbackContext = @{ Prefix = 'Invoke-PkProcessBatch: '; Warned = @{} }
@@ -3252,7 +3255,7 @@ function Invoke-PkProcessBatch {
             return
         }
         $pkStartFailures[$pkFailureKey] = @{ FilePath = $pkFilePath; Cause = $pkCause; More = 0 }
-        Write-PkMessage ("Invoke-PkProcessBatch: a command couldn't start: " + $pkError) -Level Error
+        & $pkWriteMessage ("Invoke-PkProcessBatch: a command couldn't start: " + $pkError) -Level Error
     }.GetNewClosure()
 
     $pkGroupProvider = {
@@ -3302,7 +3305,7 @@ function Invoke-PkProcessBatch {
 
     $pkJobFinalize = {
         param($pkJob, $pkPendingQueue)
-        $pkR = & $pkNewBatchResult -Command $pkJob['Command'] -Completed (Complete-PkProcess -Job $pkJob) -TimedOut ([bool]$pkJob['TimedOut'])
+        $pkR = & $pkNewBatchResult -Command $pkJob['Command'] -Completed (& $pkCompleteProcess -Job $pkJob) -TimedOut ([bool]$pkJob['TimedOut'])
         $pkResults.Add($pkR)
         if ($null -ne $pkOnComplete) {
             # Invoke-PkCallback, inlined: this runs per command.
@@ -4350,7 +4353,7 @@ function Test-PkWorkerSafetyCore {
 # ==============================================================================
 
 # Imported globally: a .GetNewClosure() block only sees global functions,
-# so this lets the batch's callbacks, and yours, call them. The same list is
+# so this lets a callback of yours call them. The same list is
 # $publicFunctions in ParallelKit.Harness.ps1; keep the two in step.
 Export-ModuleMember -Function @(
     'Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-ParallelKit', 'Register-PkCancellationSource',
