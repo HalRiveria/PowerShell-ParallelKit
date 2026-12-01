@@ -801,6 +801,18 @@ Set-PkMessageHandler -Handler { param($Message, $Level) "noise"; 42 }
 $leaked = Write-PkMessage "hello"
 Test-Assert ($null -eq $leaked) "a message handler's output doesn't leak out of Write-PkMessage"
 Set-PkMessageHandler -Handler { param($Message, $Level) $messageSink.Add(@{ Message = $Message; Level = $Level }) }.GetNewClosure()
+
+# Set in a worker, the handler would be the worker's scriptblock, run by the main thread.
+$handlerCrash = [System.Collections.Generic.List[string]]::new()
+$handlerBefore = [PkState]::MessageHandler
+$handlerRun = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Reset = $false }, @{ Reset = $true })) -SharedFunctionNames Set-PkMessageHandler -JobCrashedHandler { param($e) $handlerCrash.Add([string]$e.Exception.InnerException.Message) }.GetNewClosure() -WorkerScript {
+    param($Reset)
+    if ($Reset) { Set-PkMessageHandler $null } else { Set-PkMessageHandler { param($Message, $Level) } }
+}
+$handlerKept = [object]::ReferenceEquals($handlerBefore, [PkState]::MessageHandler)
+[PkState]::MessageHandler = $handlerBefore
+Test-Assert ($handlerRun.CrashedCount -eq 2 -and @($handlerCrash | Where-Object { $_ -like '*Set-PkMessageHandler*main thread*' }).Count -eq 2) ("Set-PkMessageHandler throws in a worker, for a handler or `$null (" + ($handlerCrash -join '; ') + ")")
+Test-Assert $handlerKept "and leaves the handler as it was"
 Write-Host ""
 }
 

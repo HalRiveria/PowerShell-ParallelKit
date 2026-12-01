@@ -1098,12 +1098,18 @@ function Set-PkMessageHandler {
     # always runs on the main thread, including for messages from worker code. If it
     # throws, the message is shown on the console instead and the run carries on.
     # Leave it early with return: continue and break end it too, but warn once.
+    # Throws in worker code; call it on the main thread.
     # .PARAMETER Handler
     # { param($Message, $Level) ... }, or $null to go back to the default (console).
     # .EXAMPLE
     # Set-PkMessageHandler { param($Message, $Level) Add-Content run.log "$Level $Message" }
     [CmdletBinding()]
     param([scriptblock]$Handler)
+    # A worker's scriptblock belongs to its runspace: the main thread running
+    # it can hang or crash.
+    if ($null -ne $global:PkWorkerQueue) {
+        throw "Set-PkMessageHandler: this is worker code, and the handler can only be set on the main thread, which runs it. Set it before starting the workers; Write-PkMessage in a worker already goes to it."
+    }
     [PkState]::MessageHandler = $Handler
 }
 
