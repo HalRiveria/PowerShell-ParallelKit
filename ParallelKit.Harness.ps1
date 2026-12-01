@@ -1477,6 +1477,34 @@ $cleanup = $null
 try { $cleanup = Invoke-PkProcessWithTimeout -FilePath $pingExe -Arguments '-n 3 127.0.0.1' -IgnoreAbort } catch { }
 Test-Assert ($null -ne $cleanup -and $cleanup.ExitCode -eq 0) "-IgnoreAbort lets a cleanup program run to the end during an abort"
 
+# A program quick enough to finish before the abort was looked at used to run.
+# Each writes a file, so a run leaves a trace.
+$quickDir = Join-Path $env:TEMP ("pk-harness-quick-" + $PID)
+$null = New-Item -ItemType Directory -Force -Path $quickDir
+$quickError = $null
+try { $null = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments ('/c echo ran> "' + $quickDir + '\abort.txt"') } catch { $quickError = [string]$_ }
+Test-Assert ($quickError -like "*wasn't started because the run is being aborted*" -and -not (Test-Path -LiteralPath ($quickDir + '\abort.txt'))) ("during an abort, a quick program isn't started (" + $quickError + ")")
+$quick = $null
+try { $quick = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments ('/c echo ran> "' + $quickDir + '\ignore.txt"') -IgnoreAbort } catch { }
+Test-Assert ($null -ne $quick -and (Test-Path -LiteralPath ($quickDir + '\ignore.txt'))) "-IgnoreAbort still runs it"
+Reset-Harness
+# The same in a worker, when its run is canceled rather than aborted.
+$quickCts = [System.Threading.CancellationTokenSource]::new()
+$quickCrash = [System.Collections.Generic.List[string]]::new()
+$quickPolls = @{ Count = 0 }
+$null = Invoke-PkRunspaceJobs -MaxParallel 1 -Cts $quickCts -DrainTimeoutSeconds 20 -JobParams (New-JobList -Jobs @(@{ Cmd = $cmdExe; Dir = $quickDir })) `
+    -PollCallback { $quickPolls.Count++; if ($quickPolls.Count -eq 3) { $quickCts.Cancel() } }.GetNewClosure() `
+    -JobCrashedHandler { param($e) $quickCrash.Add([string]$e.Exception.InnerException.Message) }.GetNewClosure() -WorkerScript {
+        param($Cmd, $Dir)
+        $waited = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-PkCancelRequested) -and $waited.Elapsed.TotalSeconds -lt 15) { [System.Threading.Thread]::Sleep(20) }
+        $null = Invoke-PkProcessWithTimeout -FilePath $Cmd -Arguments ('/c echo ran> "' + $Dir + '\ignored.txt"') -IgnoreAbort
+        $null = Invoke-PkProcessWithTimeout -FilePath $Cmd -Arguments ('/c echo ran> "' + $Dir + '\cancel.txt"')
+    }
+Test-Assert ($quickCrash.Count -eq 1 -and $quickCrash[0] -like "*wasn't started because the run is being aborted*" -and -not (Test-Path -LiteralPath ($quickDir + '\cancel.txt')) -and (Test-Path -LiteralPath ($quickDir + '\ignored.txt'))) ("in a worker whose run is canceled, a quick program isn't started, except with -IgnoreAbort (" + ($quickCrash -join '; ') + ")")
+$quickCts.Dispose()
+Remove-Item -LiteralPath $quickDir -Recurse -Force -ErrorAction SilentlyContinue
+
 # A job's own Group field is left alone.
 Reset-Harness
 $feed = @{ Given = $false }

@@ -2244,7 +2244,8 @@ function Invoke-PkProcessWithTimeout {
     # .DESCRIPTION
     # Throws if the program had to be killed: because it ran past -TimeoutMs, or
     # because the run was aborted or canceled while it was going. Anything the
-    # program started is killed with it.
+    # program started is killed with it. During an abort or cancel it throws
+    # without starting the program.
     # .PARAMETER FilePath
     # The program to run.
     # .PARAMETER Arguments
@@ -2270,8 +2271,8 @@ function Invoke-PkProcessWithTimeout {
     # nothing it left behind holds its output open. Only for a program Windows
     # gave a Job Object of its own, the normal case.
     # .PARAMETER IgnoreAbort
-    # Keep going during an abort, for a cleanup or restore step that has to run
-    # because of it.
+    # Start and keep going during an abort, for a cleanup or restore step that has
+    # to run because of it.
     # .OUTPUTS
     # Complete-PkProcess's object: ExitCode, Stdout, Stderr, StreamTimedOut,
     # StreamError, Duration (how long the program ran, from its start to its
@@ -2298,6 +2299,9 @@ function Invoke-PkProcessWithTimeout {
     # Start-PkProcess, Invoke-PkProcessBatch and Invoke-PkProcessDispatch make the
     # same check: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Invoke-PkProcessWithTimeout: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
+    # Here as well as in the loop, which only looks after its first wait: a
+    # quick program would have run to the end by then.
+    if (-not $IgnoreAbort -and ((Test-PkAbortSignal) -or (Test-PkCancelRequested))) { throw ("'" + $FilePath + "' wasn't started because the run is being aborted") }
     $job = Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState
     $job['KillTree'] = $KillTreeOnExit.IsPresent
     try {
