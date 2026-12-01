@@ -143,14 +143,14 @@ $tests.Add(@{ Name = 'Worker that returns its own error object'; Body = $pngs + 
 . $Kit
 $global:results = [System.Collections.Generic.List[object]]::new()
 $jobsParams = @{
-    MaxParallel   = 2
+    MaxConcurrent = 2
     JobParams     = @(@{ Path = (Join-Path $Data 'a.png') }, @{ Path = (Join-Path $Data 'missing.png') })
     ResultHandler = { param($r) $global:results.Add($r) }
 
 '@ + (Get-Example 'Error = $_.Exception.Message') + @'
 
 }
-$out = Invoke-PkRunspaceJobs @jobsParams
+$out = Invoke-PkRunspaceBatch @jobsParams
 Test-Check ($global:results.Count -eq 2) "a result per job ($($global:results.Count) of 2)"
 $good = @($global:results | Where-Object { $_.Path -like '*a.png' })[0]
 $missing = @($global:results | Where-Object { $_.Path -like '*missing.png' })[0]
@@ -166,7 +166,7 @@ function Write-MyLog($Message, $Level) { $global:log.Add("$Level|$Message") }
 
 '@ + (Get-Example 'Set-PkMessageHandler { param($Message, $Level)') + @'
 
-$null = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams @(@{ N = 1 }) -WorkerScript { param($N) Write-PkMessage "from worker $N" -Level Warning }
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ N = 1 }) -WorkerScript { param($N) Write-PkMessage "from worker $N" -Level Warning }
 Write-PkMessage 'from the main thread' -Level Error
 Test-Check ($global:log -contains 'Warn|from worker 1') "a worker's -Level Warning arrives as Warn ($($global:log -join '; '))"
 Test-Check ($global:log -contains 'Error|from the main thread') 'a main-thread message arrives'
@@ -240,7 +240,7 @@ $tests.Add(@{ Name = "Get-FileHash and a worker's `$ErrorActionPreference"; Body
 . $Kit
 $missingFile = Join-Path $Data 'missing.png'
 $global:results = [System.Collections.Generic.List[string]]::new()
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Path = $missingFile; UseParam = $false }, @{ Path = $missingFile; UseParam = $true }) -ResultHandler { param($r) $global:results.Add($r) } -WorkerScript {
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Path = $missingFile; UseParam = $false }, @{ Path = $missingFile; UseParam = $true }) -ResultHandler { param($r) $global:results.Add($r) } -WorkerScript {
     param($Path, $UseParam)
     $ErrorActionPreference = 'Stop'
     try {

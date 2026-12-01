@@ -107,7 +107,7 @@ $publicFunctions = @('Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-Para
     'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',
     'Get-PkAbortTriggerLabel', 'Invoke-PkRun', 'ConvertTo-PkArgumentString', 'Start-PkProcess', 'Stop-PkProcessTree',
     'Wait-PkProcess', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout', 'Invoke-PkProcessDispatch', 'Invoke-PkProcessBatch',
-    'Invoke-PkRunspaceJobs', 'Test-PkWorkerSafety')
+    'Invoke-PkRunspaceBatch', 'Test-PkWorkerSafety')
 # cmd exits at once, but the ping it starts with `start /b` keeps the output
 # pipe open about 3 s longer.
 $heldArgs = '/d /c echo before& start /b ping -n 4 127.0.0.1 >nul& echo after'
@@ -256,12 +256,12 @@ $worker = {
 }
 $jobs = New-JobList -Jobs @(1..8 | ForEach-Object { @{ Id = $_; Track = $track; Gate = $gate } })
 $results = [System.Collections.Generic.List[hashtable]]::new()
-$out = Invoke-PkRunspaceJobs -WorkerScript $worker -JobParams $jobs -MaxParallel 3 -SharedFunctionNames @('Get-HarnessDouble') `
+$out = Invoke-PkRunspaceBatch -WorkerScript $worker -JobParams $jobs -MaxConcurrent 3 -SharedFunctionNames @('Get-HarnessDouble') `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() -CheckWorkerSafety
 Test-Assert ($results.Count -eq 8) "all 8 jobs return a result"
 $sum = 0; foreach ($r in $results) { $sum += $r.Doubled }
 Test-Assert ($sum -eq 72) "the shared user function ran inside the workers (sum of doubles = 72)"
-Test-Assert ($track.Max -le 3 -and $track.Max -ge 2) ("never more than MaxParallel workers at once (peak " + $track.Max + ")")
+Test-Assert ($track.Max -le 3 -and $track.Max -ge 2) ("never more than MaxConcurrent workers at once (peak " + $track.Max + ")")
 Test-Assert (@($script:messages | Where-Object { $_.Message -like 'worker * done' }).Count -eq 8) "all 8 worker messages reach the main-thread handler"
 Test-Assert ($out.CrashedCount -eq 0 -and -not $out.Aborted -and $out.ForceStoppedCount -eq 0) "a clean run reports no crashes, no abort, nothing force-stopped"
 Test-Assert ([PkState]::SourceCount -eq 0) "the run's own cancellation source is unregistered afterwards"
@@ -274,14 +274,14 @@ Reset-Harness
 $feed = @{ Next = 1 }
 $provider = { if ($feed.Next -gt 5) { return $null }; $j = @{ Id = $feed.Next }; $feed.Next++; return $j }.GetNewClosure()
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -WorkerScript { param([int]$Id) return $Id } -NextJobProvider $provider -MaxParallel 2 `
+$out = Invoke-PkRunspaceBatch -WorkerScript { param([int]$Id) return $Id } -NextJobProvider $provider -MaxConcurrent 2 `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($results.Count -eq 5) "-NextJobProvider feeds jobs until it returns null"
 
 $crashes = [System.Collections.Generic.List[object]]::new()
 $results = [System.Collections.Generic.List[object]]::new()
 $jobs = New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })
-$out = Invoke-PkRunspaceJobs -WorkerScript { param([int]$Id) if ($Id -eq 2) { throw "boom" }; return $Id } -JobParams $jobs -MaxParallel 2 `
+$out = Invoke-PkRunspaceBatch -WorkerScript { param([int]$Id) if ($Id -eq 2) { throw "boom" }; return $Id } -JobParams $jobs -MaxConcurrent 2 `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() -JobCrashedHandler { param($e) $crashes.Add($e) }.GetNewClosure()
 Test-Assert ($out.CrashedCount -eq 1 -and $crashes.Count -eq 1) "a worker that throws is counted and reported to -JobCrashedHandler"
 Test-Assert ($results.Count -eq 2) "the other workers still return their results"
@@ -292,28 +292,28 @@ $crashedProp = $out.PSObject.Properties['Crashed']   # read safely: strict mode 
 Test-Assert ($null -ne $crashedProp -and @($crashedProp.Value).Count -eq 1 -and $crashedProp.Value[0].Job['Id'] -eq 2 -and $crashedProp.Value[0].Error -is [System.Management.Automation.ErrorRecord]) "the return object lists the crashed job and its error"
 $crashWorker = { param([int]$Id) if ($Id -eq 2) { throw "boom" }; return $Id }
 $seenJobs = [System.Collections.Generic.List[object]]::new()
-$null = Invoke-PkRunspaceJobs -WorkerScript $crashWorker -JobParams $jobs -MaxParallel 2 -JobCrashedHandler { param($e, $job) $seenJobs.Add($job) }.GetNewClosure()
+$null = Invoke-PkRunspaceBatch -WorkerScript $crashWorker -JobParams $jobs -MaxConcurrent 2 -JobCrashedHandler { param($e, $job) $seenJobs.Add($job) }.GetNewClosure()
 Test-Assert ($seenJobs.Count -eq 1 -and $null -ne $seenJobs[0] -and $seenJobs[0]['Id'] -eq 2) "a -JobCrashedHandler with a second parameter gets the job that crashed"
 $seenArgs = @{ Count = -1; Id = $null }
-$null = Invoke-PkRunspaceJobs -WorkerScript $crashWorker -JobParams $jobs -MaxParallel 2 -JobCrashedHandler { $seenArgs.Count = $args.Count; $seenArgs.Id = $args[1]['Id'] }.GetNewClosure()
+$null = Invoke-PkRunspaceBatch -WorkerScript $crashWorker -JobParams $jobs -MaxConcurrent 2 -JobCrashedHandler { $seenArgs.Count = $args.Count; $seenArgs.Id = $args[1]['Id'] }.GetNewClosure()
 Test-Assert ($seenArgs.Count -eq 2 -and $seenArgs.Id -eq 2) ("a -JobCrashedHandler with no param() gets the error and the job in `$args (count " + $seenArgs.Count + ")")
 # One-parameter handlers that would throw on a second argument still work.
 $advanced = @{ Calls = 0 }
-$null = Invoke-PkRunspaceJobs -WorkerScript $crashWorker -JobParams $jobs -MaxParallel 2 -JobCrashedHandler { [CmdletBinding()] param($e) $advanced.Calls++ }.GetNewClosure()
+$null = Invoke-PkRunspaceBatch -WorkerScript $crashWorker -JobParams $jobs -MaxConcurrent 2 -JobCrashedHandler { [CmdletBinding()] param($e) $advanced.Calls++ }.GetNewClosure()
 Test-Assert ($advanced.Calls -eq 1) "a one-parameter [CmdletBinding()] -JobCrashedHandler is still called"
 function Receive-HarnessCrash($e, $job) { $script:harnessCrashId = $job['Id'] }
 $script:harnessCrashId = $null
-$null = Invoke-PkRunspaceJobs -WorkerScript $crashWorker -JobParams $jobs -MaxParallel 2 -JobCrashedHandler ${function:Receive-HarnessCrash}
+$null = Invoke-PkRunspaceBatch -WorkerScript $crashWorker -JobParams $jobs -MaxConcurrent 2 -JobCrashedHandler ${function:Receive-HarnessCrash}
 Test-Assert ($script:harnessCrashId -eq 2) "a function used as -JobCrashedHandler, with function f(`$e, `$job) parameters, gets the job"
 # A handler that throws is reported, not swallowed.
 Reset-Harness
-$null = Invoke-PkRunspaceJobs -WorkerScript $crashWorker -JobParams $jobs -MaxParallel 2 -JobCrashedHandler { param($e) throw "handler bug" }
+$null = Invoke-PkRunspaceBatch -WorkerScript $crashWorker -JobParams $jobs -MaxConcurrent 2 -JobCrashedHandler { param($e) throw "handler bug" }
 Test-Assert (@($script:messages | Where-Object { $_.Message -like '*-JobCrashedHandler threw*handler bug*' }).Count -eq 1) "a -JobCrashedHandler that throws is reported as a message"
 # Workers that throw while an abort waits for them count as crashes too.
 Reset-Harness
 $poll = @{ Count = 0 }
 $drainCrashes = [System.Collections.Generic.List[object]]::new()
-$drainOut = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -WorkerScript {
+$drainOut = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -WorkerScript {
     param([int]$Id)
     for ($i = 0; $i -lt 100; $i++) { if (Test-PkCancelRequested) { break }; [System.Threading.Thread]::Sleep(50) }
     [System.Threading.Thread]::Sleep(500)
@@ -324,12 +324,12 @@ Test-Assert ($drainOut.Aborted -and $drainOut.CrashedCount -eq 2 -and $null -ne 
 Reset-Harness
 
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Id) } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxParallel 1 -SharedFunctionNames @('No-SuchFunction') } catch { $threw = ($_.ToString() -like "*No-SuchFunction*") }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Id) } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxConcurrent 1 -SharedFunctionNames @('No-SuchFunction') } catch { $threw = ($_.ToString() -like "*No-SuchFunction*") }
 Test-Assert $threw "an unknown -SharedFunctionNames entry fails up front with the name in the message"
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Id) } -JobParams (New-JobList -Jobs @(@{ Id = 1; Extra = 2 })) -MaxParallel 1 } catch { $threw = ($_.ToString() -like "*Extra*") }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Id) } -JobParams (New-JobList -Jobs @(@{ Id = 1; Extra = 2 })) -MaxConcurrent 1 } catch { $threw = ($_.ToString() -like "*Extra*") }
 Test-Assert $threw "a job key the worker doesn't declare fails with a clear message"
-$emptyOut = Invoke-PkRunspaceJobs -WorkerScript { param($Id) } -JobParams ([System.Collections.Generic.List[hashtable]]::new()) -MaxParallel 1
+$emptyOut = Invoke-PkRunspaceBatch -WorkerScript { param($Id) } -JobParams ([System.Collections.Generic.List[hashtable]]::new()) -MaxConcurrent 1
 Test-Assert ($emptyOut.CrashedCount -eq 0 -and -not $emptyOut.Aborted) "an empty job list returns immediately"
 Write-Host ""
 }
@@ -350,7 +350,7 @@ $jobs = New-JobList -Jobs @(1..6 | ForEach-Object { @{ Id = $_ } })
 $results = [System.Collections.Generic.List[hashtable]]::new()
 $poll = @{ Count = 0 }
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$out = Invoke-PkRunspaceJobs -WorkerScript $worker -JobParams $jobs -MaxParallel 2 `
+$out = Invoke-PkRunspaceBatch -WorkerScript $worker -JobParams $jobs -MaxConcurrent 2 `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() `
     -PollCallback { $poll.Count++; if ($poll.Count -eq 5) { Request-PkAbort } }.GetNewClosure()
 $sw.Stop()
@@ -366,8 +366,8 @@ Test-Assert (@($script:messages | Where-Object { $_.Message -like '*Abort reques
 Reset-Harness
 $poll = @{ Count = 0 }
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$out = Invoke-PkRunspaceJobs -WorkerScript { param([int]$Id) [System.Threading.Thread]::Sleep(6000); return $Id } `
-    -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -MaxParallel 2 -DrainTimeoutSeconds 1 `
+$out = Invoke-PkRunspaceBatch -WorkerScript { param([int]$Id) [System.Threading.Thread]::Sleep(6000); return $Id } `
+    -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -MaxConcurrent 2 -AbortTimeoutSeconds 1 `
     -PollCallback { $poll.Count++; if ($poll.Count -eq 3) { Request-PkAbort } }.GetNewClosure()
 $sw.Stop()
 Test-Assert ($out.ForceStoppedCount -eq 2) "workers that ignore the cancel are force-stopped after the drain timeout"
@@ -615,7 +615,7 @@ $engine = {
 $peak = @{ Max = 0 }
 $results = [System.Collections.Generic.List[hashtable]]::new()
 $jobs = New-JobList -Jobs @(@{ Name = 'A'; Budget = $budget; PingExe = $pingExe; Peak = $peak }, @{ Name = 'B'; Budget = $budget; PingExe = $pingExe; Peak = $peak })
-$out = Invoke-PkRunspaceJobs -WorkerScript $engine -JobParams $jobs -MaxParallel 2 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() -CheckWorkerSafety
+$out = Invoke-PkRunspaceBatch -WorkerScript $engine -JobParams $jobs -MaxConcurrent 2 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() -CheckWorkerSafety
 Test-Assert ($out.CrashedCount -eq 0) "dispatchers run inside worker runspaces without crashing"
 $total = 0; foreach ($r in $results) { $total += $r.Done }
 Test-Assert ($total -eq 8) ("both engines finish all their processes (8 total, got " + $total + ")")
@@ -638,7 +638,7 @@ $churn = {
     return $Id
 }
 $before = [PkState]::SourceCount
-$churnOut = Invoke-PkRunspaceJobs -WorkerScript $churn -JobParams (New-JobList -Jobs @(1..6 | ForEach-Object { @{ Id = $_ } })) -MaxParallel 6
+$churnOut = Invoke-PkRunspaceBatch -WorkerScript $churn -JobParams (New-JobList -Jobs @(1..6 | ForEach-Object { @{ Id = $_ } })) -MaxConcurrent 6
 Test-Assert ($churnOut.CrashedCount -eq 0 -and [PkState]::SourceCount -eq $before) "cancellation sources can be registered and unregistered from 6 workers at once"
 Write-Host ""
 }
@@ -718,40 +718,40 @@ Test-Assert ($f.Count -eq 0) "'# pk:ignore' on the line accepts a finding"
 $f = Test-PkWorkerSafety -WorkerScript { param($Id) Write-PkMessage "x"; if (Test-PkCancelRequested) { return }; $null = Start-PkProcess -FilePath 'x' }
 Test-Assert ($f.Count -eq 0) "the kit's own worker functions never need listing"
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Id) $null = [Func[int]]{ 1 } } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxParallel 1 -CheckWorkerSafety } catch { $threw = ($_.ToString() -like '*Func*') }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Id) $null = [Func[int]]{ 1 } } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxConcurrent 1 -CheckWorkerSafety } catch { $threw = ($_.ToString() -like '*Func*') }
 Test-Assert $threw "-CheckWorkerSafety refuses to launch unsafe worker code, naming the problem"
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Id) $null = [Func[int]]{ 1 } } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxParallel 1 } catch { $threw = ($_.ToString() -like '*Func*') }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Id) $null = [Func[int]]{ 1 } } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxConcurrent 1 } catch { $threw = ($_.ToString() -like '*Func*') }
 Test-Assert $threw "the worker-safety check runs without being asked"
 $out = $null
-try { $out = Invoke-PkRunspaceJobs -WorkerScript { param($Id) $null = [Func[int]]{ 1 } } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxParallel 1 -CheckWorkerSafety:$false } catch { Write-Host "  opt-out threw: $_" }
+try { $out = Invoke-PkRunspaceBatch -WorkerScript { param($Id) $null = [Func[int]]{ 1 } } -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxConcurrent 1 -CheckWorkerSafety:$false } catch { Write-Host "  opt-out threw: $_" }
 Test-Assert ($null -ne $out -and $out.CrashedCount -eq 0) "-CheckWorkerSafety:`$false turns the check off"
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -WorkerScript { param($Id) return @(1, 2, 3) | Where-Object { $_ -gt 1 } | Measure-Object -Sum | ForEach-Object { $_.Sum + $Id } } `
-    -JobParams (New-JobList -Jobs @(@{ Id = 10 }, @{ Id = 20 })) -MaxParallel 2 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
+$out = Invoke-PkRunspaceBatch -WorkerScript { param($Id) return @(1, 2, 3) | Where-Object { $_ -gt 1 } | Measure-Object -Sum | ForEach-Object { $_.Sum + $Id } } `
+    -JobParams (New-JobList -Jobs @(@{ Id = 10 }, @{ Id = 20 })) -MaxConcurrent 2 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.CrashedCount -eq 0 -and (@($results | Sort-Object) -join ',') -eq '15,25') "workers can run cmdlets, including ones that take a scriptblock"
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -WorkerScript { param($Path) return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } `
-    -JobParams (New-JobList -Jobs @(@{ Path = $cmdExe })) -MaxParallel 1 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
+$out = Invoke-PkRunspaceBatch -WorkerScript { param($Path) return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } `
+    -JobParams (New-JobList -Jobs @(@{ Path = $cmdExe })) -MaxConcurrent 1 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.CrashedCount -eq 0 -and $results.Count -eq 1 -and $results[0] -eq (Get-FileHash -LiteralPath $cmdExe -Algorithm SHA256).Hash) "a function from a module (Get-FileHash) needn't be shared, and autoloads in the worker"
 
 # A scriptblock passed as a job value runs against the main thread's session
 # state - refused at launch, with the pass-as-text workaround.
 $mainThreadBlock = { param($x) $x * 2 }
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Fn) } -JobParams (New-JobList -Jobs @(@{ Fn = 'ok' }, @{ Fn = $mainThreadBlock })) -MaxParallel 1 } catch { $threw = ($_.ToString() -like "*job 1*'Fn'*Create*Nothing was started*") }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Fn) } -JobParams (New-JobList -Jobs @(@{ Fn = 'ok' }, @{ Fn = $mainThreadBlock })) -MaxConcurrent 1 } catch { $threw = ($_.ToString() -like "*job 1*'Fn'*Create*Nothing was started*") }
 Test-Assert $threw "a scriptblock job value is refused before any worker starts, naming the job and key"
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Fns) } -JobParams (New-JobList -Jobs @(@{ Fns = @(1, $mainThreadBlock) })) -MaxParallel 1 } catch { $threw = ($_.ToString() -like "*'Fns'*") }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Fns) } -JobParams (New-JobList -Jobs @(@{ Fns = @(1, $mainThreadBlock) })) -MaxConcurrent 1 } catch { $threw = ($_.ToString() -like "*'Fns'*") }
 Test-Assert $threw "a scriptblock inside an array job value is refused too"
 $threw = $false
 $providerState = @{ Given = 0 }
 $provider = { if ($providerState.Given -ge 2) { return $null }; $providerState.Given++; if ($providerState.Given -eq 2) { return @{ Fn = $mainThreadBlock } }; return @{ Fn = 'ok' } }.GetNewClosure()
-try { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Fn) } -NextJobProvider $provider -MaxParallel 1 } catch { $threw = ($_.ToString() -like "*-NextJobProvider*'Fn'*") }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Fn) } -NextJobProvider $provider -MaxConcurrent 1 } catch { $threw = ($_.ToString() -like "*-NextJobProvider*'Fn'*") }
 Test-Assert $threw "a scriptblock job value from -NextJobProvider is refused"
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -WorkerScript { param($FnText, $Id) $fn = [scriptblock]::Create($FnText); return (& $fn $Id) } `
-    -JobParams (New-JobList -Jobs @(@{ FnText = $mainThreadBlock.ToString(); Id = 4 })) -MaxParallel 1 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
+$out = Invoke-PkRunspaceBatch -WorkerScript { param($FnText, $Id) $fn = [scriptblock]::Create($FnText); return (& $fn $Id) } `
+    -JobParams (New-JobList -Jobs @(@{ FnText = $mainThreadBlock.ToString(); Id = 4 })) -MaxConcurrent 1 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.CrashedCount -eq 0 -and $results.Count -eq 1 -and $results[0] -eq 8) "the pass-as-text workaround runs"
 Write-Host ""
 }
@@ -772,14 +772,14 @@ if (Test-HarnessSection 'M' "callbacks that output things") {
 Reset-Harness
 # Every callback below emits stray output. None of it may reach a return value.
 $poll = @{ Count = 0 }
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(1..4 | ForEach-Object { @{ Id = $_ } })) `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(1..4 | ForEach-Object { @{ Id = $_ } })) `
     -WorkerScript { param([int]$Id) for ($i = 0; $i -lt 50; $i++) { if (Test-PkCancelRequested) { return $Id }; [System.Threading.Thread]::Sleep(100) }; return $Id } `
     -ResultHandler { param($r) $true; 123 } `
     -PollCallback { $poll.Count++; if ($poll.Count -eq 4) { Request-PkAbort }; "noise" }.GetNewClosure()
 Test-Assert ($out -is [System.Management.Automation.PSCustomObject] -and $out.Aborted) "runspace jobs: noisy -ResultHandler/-PollCallback don't corrupt the result, even through an abort drain"
 
 Reset-Harness
-$crashOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param($Id) throw "x" } -JobCrashedHandler { param($e) "noise"; 5 }
+$crashOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param($Id) throw "x" } -JobCrashedHandler { param($e) "noise"; 5 }
 Test-Assert ($crashOut -is [System.Management.Automation.PSCustomObject] -and $crashOut.CrashedCount -eq 1) "runspace jobs: a noisy -JobCrashedHandler doesn't corrupt the result"
 
 Reset-Harness
@@ -805,7 +805,7 @@ Set-PkMessageHandler -Handler { param($Message, $Level) $messageSink.Add(@{ Mess
 # Set in a worker, the handler would be the worker's scriptblock, run by the main thread.
 $handlerCrash = [System.Collections.Generic.List[string]]::new()
 $handlerBefore = [PkState]::MessageHandler
-$handlerRun = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Reset = $false }, @{ Reset = $true })) -SharedFunctionNames Set-PkMessageHandler -JobCrashedHandler { param($e) $handlerCrash.Add([string]$e.Exception.InnerException.Message) }.GetNewClosure() -WorkerScript {
+$handlerRun = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Reset = $false }, @{ Reset = $true })) -SharedFunctionNames Set-PkMessageHandler -JobCrashedHandler { param($e) $handlerCrash.Add([string]$e.Exception.InnerException.Message) }.GetNewClosure() -WorkerScript {
     param($Reset)
     if ($Reset) { Set-PkMessageHandler $null } else { Set-PkMessageHandler { param($Message, $Level) } }
 }
@@ -879,7 +879,7 @@ Reset-Harness
 $mine = [System.Threading.CancellationTokenSource]::new()
 $poll = @{ Count = 0 }
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -Cts $mine -JobParams (New-JobList -Jobs @(1..6 | ForEach-Object { @{ Id = $_ } })) `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -Cts $mine -JobParams (New-JobList -Jobs @(1..6 | ForEach-Object { @{ Id = $_ } })) `
     -WorkerScript { param([int]$Id) for ($i = 0; $i -lt 50; $i++) { if (Test-PkCancelRequested) { return $Id }; [System.Threading.Thread]::Sleep(100) }; return $Id } `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() `
     -PollCallback { $poll.Count++; if ($poll.Count -eq 4) { Request-PkAbort } }.GetNewClosure()
@@ -918,14 +918,14 @@ Reset-Harness
 Request-PkAbort
 $null = Test-PkAbortSignal
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(1..4 | ForEach-Object { @{ Id = $_ } })) `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(1..4 | ForEach-Object { @{ Id = $_ } })) `
     -WorkerScript { param([int]$Id) if (Test-PkCancelRequested) { return }; return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.Aborted -eq $true -and $results.Count -eq 0) "a run started while an earlier abort is still in force reports Aborted instead of silently doing nothing"
 $batchAfter = Invoke-PkProcessBatch -Commands @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) -MaxConcurrent 1
 Test-Assert ($batchAfter.Aborted -eq $true) "the same goes for a process batch"
 Reset-PkAbortState
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(1..4 | ForEach-Object { @{ Id = $_ } })) `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(1..4 | ForEach-Object { @{ Id = $_ } })) `
     -WorkerScript { param([int]$Id) if (Test-PkCancelRequested) { return }; return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert (-not $out.Aborted -and $results.Count -eq 4) "after Reset-PkAbortState the next run is normal again"
 
@@ -1130,7 +1130,7 @@ Set-PkMessageHandler -Handler { param($Message, $Level) throw "log file locked" 
 $results = [System.Collections.Generic.List[object]]::new()
 $threw = $false
 try {
-    $out = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) `
+    $out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) `
         -WorkerScript { param([int]$Id) Write-PkMessage ("from " + $Id); if ($Id -eq 2) { throw "boom" }; return $Id } `
         -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 } catch { $threw = $true }
@@ -1152,7 +1152,7 @@ Test-Assert (@($script:messages | Where-Object { $_.Level -eq 'Warn' -and $_.Mes
 Reset-Harness
 $feed = @{ Next = 1 }
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -WorkerScript { param([int]$Id) return $Id } `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -WorkerScript { param([int]$Id) return $Id } `
     -NextJobProvider { if ($feed.Next -gt 3) { return $null }; "noise"; $j = @{ Id = $feed.Next }; $feed.Next++; return $j }.GetNewClosure() `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($results.Count -eq 3 -and $out.CrashedCount -eq 0) "a job provider that lets stray output escape still feeds its jobs"
@@ -1167,7 +1167,7 @@ $ran = @{ Count = 0 }
 $gate = [object]::new()
 $threw = $false
 try {
-    $null = Invoke-PkRunspaceJobs -MaxParallel 1 `
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 `
         -JobParams (New-JobList -Jobs @(@{ Id = 1; Ran = $ran; Gate = $gate }, @{ Id = 2; Ran = $ran; Gate = $gate }, @{ Id = 3; Ran = $ran; Gate = $gate; Typo = 1 })) `
         -WorkerScript { param([int]$Id, $Ran, $Gate) [System.Threading.Monitor]::Enter($Gate); try { $Ran.Count++ } finally { [System.Threading.Monitor]::Exit($Gate) }; return $Id }
 } catch { $threw = ($_.ToString() -like "*job 2 supplies 'Typo'*Nothing was started*") }
@@ -1182,7 +1182,7 @@ $results = [System.Collections.Generic.List[object]]::new()
 $loopGuard = @{ Calls = 0 }
 $threw = $null
 try {
-    $null = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -WorkerScript { param([int]$Id) $Id } -ResultHandler {
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -WorkerScript { param([int]$Id) $Id } -ResultHandler {
         param($r)
         $loopGuard.Calls++
         if ($loopGuard.Calls -gt 20) { throw 'still looping after 20 handler calls' }
@@ -1198,7 +1198,7 @@ $loopGuard = @{ Calls = 0 }
 $poll = @{ Count = 0 }
 $threw = $null
 try {
-    $null = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) -WorkerScript {
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) -WorkerScript {
         param([int]$Id)
         # Finish only after the abort, and late enough that the main loop has
         # already handed over to the drain.
@@ -1220,7 +1220,7 @@ Test-Assert ($null -eq $threw -and $loopGuard.Calls -eq 2 -and $results.Count -e
 # A -JobCrashedHandler without a closure sees the caller's $results.
 Reset-Harness
 $results = [System.Collections.Generic.List[object]]::new()
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param([int]$Id) throw "x" } -JobCrashedHandler { param($e) $results.Add($e) }
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param([int]$Id) throw "x" } -JobCrashedHandler { param($e) $results.Add($e) }
 Test-Assert ($results.Count -eq 1) ("a -JobCrashedHandler without a closure reaches the caller's `$results (count=" + $results.Count + ")")
 Reset-Harness
 Write-Host ""
@@ -1282,16 +1282,16 @@ Test-Assert (-not $threw -and $state.Finalized -eq 2 -and $d.GroupResults.Count 
 Reset-Harness
 $results = [System.Collections.Generic.List[object]]::new()
 $oneJob = foreach ($n in @(7)) { @{ Id = $n } }
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams $oneJob -WorkerScript { param([int]$Id) return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams $oneJob -WorkerScript { param([int]$Id) return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($results.Count -eq 1 -and $results[0] -eq 7) "-JobParams accepts a job list that collapsed to a single hashtable"
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param([int]$Id) return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param([int]$Id) return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($results.Count -eq 2) "-JobParams accepts a plain array of hashtables"
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Id = 1 }, 'oops') -WorkerScript { param($Id) } } catch { $threw = ($_.ToString() -like '*entry 1 is not a hashtable*') }
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }, 'oops') -WorkerScript { param($Id) } } catch { $threw = ($_.ToString() -like '*entry 1 is not a hashtable*') }
 Test-Assert $threw "-JobParams with a non-hashtable entry fails with a message naming the entry"
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Id = 1 }, $null) -WorkerScript { param($Id) } } catch { $threw = ($_.ToString() -like '*entry 1 is not a hashtable*') }
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }, $null) -WorkerScript { param($Id) } } catch { $threw = ($_.ToString() -like '*entry 1 is not a hashtable*') }
 Test-Assert $threw "-JobParams with a `$null entry fails the same way"
 
 # So does a shared budget.
@@ -1416,7 +1416,7 @@ Reset-Harness
 $poll = @{ Count = 0 }
 $workerErrors = [System.Collections.Generic.List[object]]::new()
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$out = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ PingExe = $pingExe } -DrainTimeoutSeconds 20 `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ PingExe = $pingExe } -AbortTimeoutSeconds 20 `
     -WorkerScript { param($PingExe) try { $null = Invoke-PkProcessWithTimeout -FilePath $PingExe -Arguments '-n 30 127.0.0.1' -TimeoutMs 25000; return 'finished' } catch { return [string]$_ } } `
     -ResultHandler { param($r) $workerErrors.Add($r) }.GetNewClosure() `
     -PollCallback { $poll.Count++; if ($poll.Count -eq 6) { Request-PkAbort } }.GetNewClosure()
@@ -1450,7 +1450,7 @@ Test-Assert ([PkConsoleCtrl]::RunActive -eq $false) "the run still disarms at it
 # A worker that turns strict mode on can still use the kit's functions.
 Reset-Harness
 $results = [System.Collections.Generic.List[object]]::new()
-$out = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ CmdExe = $cmdExe } `
+$out = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ CmdExe = $cmdExe } `
     -WorkerScript {
         param($CmdExe)
         Set-StrictMode -Version Latest   # pk:ignore
@@ -1513,7 +1513,7 @@ Reset-Harness
 $quickCts = [System.Threading.CancellationTokenSource]::new()
 $quickCrash = [System.Collections.Generic.List[string]]::new()
 $quickPolls = @{ Count = 0 }
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -Cts $quickCts -DrainTimeoutSeconds 20 -JobParams (New-JobList -Jobs @(@{ Cmd = $cmdExe; Dir = $quickDir })) `
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -Cts $quickCts -AbortTimeoutSeconds 20 -JobParams (New-JobList -Jobs @(@{ Cmd = $cmdExe; Dir = $quickDir })) `
     -PollCallback { $quickPolls.Count++; if ($quickPolls.Count -eq 3) { $quickCts.Cancel() } }.GetNewClosure() `
     -JobCrashedHandler { param($e) $quickCrash.Add([string]$e.Exception.InnerException.Message) }.GetNewClosure() -WorkerScript {
         param($Cmd, $Dir)
@@ -1560,7 +1560,7 @@ $ownTokenEngine = {
 $results = [System.Collections.Generic.List[hashtable]]::new()
 $poll = @{ Count = 0 }
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$out = Invoke-PkRunspaceJobs -WorkerScript $ownTokenEngine -JobParams @{ PingExe = $pingExe } -MaxParallel 1 -DrainTimeoutSeconds 20 `
+$out = Invoke-PkRunspaceBatch -WorkerScript $ownTokenEngine -JobParams @{ PingExe = $pingExe } -MaxConcurrent 1 -AbortTimeoutSeconds 20 `
     -ResultHandler { param($r) $results.Add($r) }.GetNewClosure() `
     -PollCallback { $poll.Count++; if ($poll.Count -eq 15) { Request-PkAbort } }.GetNewClosure()
 $sw.Stop()
@@ -1581,7 +1581,7 @@ $shapeOne = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/c exit 0'
 Test-Assert ((Get-HarnessShape $shapeOne) -eq 'ExitCode,Stdout,Stderr,StreamTimedOut,StreamError,Duration,StdoutDroppedChars,StderrDroppedChars') ("Invoke-PkProcessWithTimeout returns an object (" + (Get-HarnessShape $shapeOne) + ")")
 $shapeDispatch = Invoke-PkProcessDispatch -MaxConcurrent 1 -GroupProvider { return $null } -JobBuilder { param($g) } -JobFinalize { param($j, $p) }
 Test-Assert ((Get-HarnessShape $shapeDispatch) -eq 'GroupResults,Aborted,ForceKilledCount,JobStarterFailedCount') ("the dispatcher returns an object (" + (Get-HarnessShape $shapeDispatch) + ")")
-$shapeJobs = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ Id = 1 } -WorkerScript { param($Id) }
+$shapeJobs = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ Id = 1 } -WorkerScript { param($Id) }
 Test-Assert ((Get-HarnessShape $shapeJobs) -eq 'ForceStoppedCount,CrashedCount,Aborted,Crashed,Errors') ("runspace jobs return an object (" + (Get-HarnessShape $shapeJobs) + ")")
 $shapeFindings = Test-PkWorkerSafety -WorkerScript { param($Id) $null = [Func[int]]{ 1 } }
 $shapeFinding = $shapeFindings[0]
@@ -1782,7 +1782,7 @@ Reset-Harness
 $presser = Start-HarnessPresses
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $rsOut = Invoke-PkRun {
-    Invoke-PkRunspaceJobs -MaxParallel 3 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) -DrainTimeoutSeconds 25 `
+    Invoke-PkRunspaceBatch -MaxConcurrent 3 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) -AbortTimeoutSeconds 25 `
         -WorkerScript { param([int]$Id) for ($i = 0; $i -lt 150; $i++) { [System.Threading.Thread]::Sleep(100) }; $Id }
 }.GetNewClosure()
 $sw.Stop()
@@ -1795,7 +1795,7 @@ Reset-Harness
 $parked = @{ AfterDrain = $null }
 $poll = @{ Count = 0 }
 Invoke-PkRun {
-    $null = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) `
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) `
         -WorkerScript { param([int]$Id) for ($i = 0; $i -lt 100; $i++) { if (Test-PkCancelRequested) { break }; [System.Threading.Thread]::Sleep(50) }; $Id } `
         -PollCallback { $poll.Count++; if ($poll.Count -eq 3) { Request-PkAbort } }.GetNewClosure()
     $parked.AfterDrain = [PkConsoleCtrl]::DrainComplete.IsSet
@@ -2219,7 +2219,7 @@ Push-Location -LiteralPath $workerDir
 $workerDir = (Get-Location).ProviderPath   # the long form; %TEMP% can be an 8.3 path
 try {
     $seen = [System.Collections.Generic.List[object]]::new()
-    $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) `
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) `
         -WorkerScript $cleanWorker -ResultHandler { param($r) $seen.Add($r) }.GetNewClosure()
     $badLocation = @($seen | Where-Object { $_.Location -ine $workerDir } | ForEach-Object { "job " + $_.Id + "=" + $_.Location })
     Test-Assert ($seen.Count -eq 3 -and $badLocation.Count -eq 0) ("each worker job starts in the caller's location, even after an earlier job changed folder (wrong: " + ($badLocation -join ', ') + ")")
@@ -2232,7 +2232,7 @@ try {
         Push-Location -LiteralPath 'PkHarnessJobs:\'
         try {
             $onDrive = [System.Collections.Generic.List[object]]::new()
-            $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) `
+            $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) `
                 -WorkerScript $cleanWorker -ResultHandler { param($r) $onDrive.Add($r) }.GetNewClosure()
         } finally { Pop-Location }
     } finally { Remove-PSDrive -Name PkHarnessJobs -Scope Script }
@@ -2312,7 +2312,7 @@ Test-Assert ($plainBatch.Results.Count -eq 2 -and $foreign -eq 0 -and $results.C
 Test-Assert ($sawTimeout.Value -eq 99) ("a plain -OnComplete reads the caller's `$TimeoutSeconds, not the batch's parameter (" + $sawTimeout.Value + ")")
 Remove-Variable -Name TimeoutSeconds
 $outcome = @{}
-$plainJobs = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param([int]$Id) @{ Id = ("job" + $Id) } } -ResultHandler { param($r) $outcome[$r.Id] = 1 }
+$plainJobs = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param([int]$Id) @{ Id = ("job" + $Id) } } -ResultHandler { param($r) $outcome[$r.Id] = 1 }
 $privateCall = @(Test-PkWorkerSafety -WorkerScript { param($N) Invoke-PkMessageHandler -Message 'x' -Level Info })
 Test-Assert ($privateCall.Count -eq 1 -and $privateCall[0].Rule -eq 'MissingFunction') ("worker code calling one of the kit's private helpers is still flagged (" + (@($privateCall | ForEach-Object { $_.Rule }) -join ',') + ")")
 Test-Assert ($outcome.Count -eq 1 -and @($plainJobs.PSObject.Properties).Count -eq 5) ("a plain -ResultHandler writes to the caller's `$outcome, not the kit's return value (caller's " + $outcome.Count + ")")
@@ -2331,12 +2331,12 @@ $lookupScript = Join-Path $env:TEMP ("pk-lookup-" + [guid]::NewGuid().ToString("
 function Get-LookupDouble { param(`$N) 2 * `$N }
 function Get-LookupState { `$script:lookupState }
 `$out = [System.Collections.Generic.List[object]]::new()
-`$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ N = 3 }) -SharedFunctionNames Get-LookupDouble -WorkerScript { param(`$N) Get-LookupDouble -N `$N } -ResultHandler { param(`$r) `$out.Add(`$r) }.GetNewClosure()
+`$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ N = 3 }) -SharedFunctionNames Get-LookupDouble -WorkerScript { param(`$N) Get-LookupDouble -N `$N } -ResultHandler { param(`$r) `$out.Add(`$r) }.GetNewClosure()
 Write-Output ('script fn=' + (`$out -join ','))
 function Invoke-LookupOuter {
     function Get-LookupInner { param(`$N) 10 * `$N }
     `$inner = [System.Collections.Generic.List[object]]::new()
-    `$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ N = 4 }) -SharedFunctionNames Get-LookupInner -WorkerScript { param(`$N) Get-LookupInner -N `$N } -ResultHandler { param(`$r) `$inner.Add(`$r) }.GetNewClosure()
+    `$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ N = 4 }) -SharedFunctionNames Get-LookupInner -WorkerScript { param(`$N) Get-LookupInner -N `$N } -ResultHandler { param(`$r) `$inner.Add(`$r) }.GetNewClosure()
     Write-Output ('inner fn=' + (`$inner -join ','))
 }
 Invoke-LookupOuter
@@ -2358,7 +2358,7 @@ $modPath = Join-Path $modDir 'PkHarnessMod.psm1'
 function Get-ModPrivate { param($N) 100 + $N }
 function Invoke-ModWork {
     $out = [System.Collections.Generic.List[object]]::new()
-    $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ N = 5 }) -SharedFunctionNames Get-ModPrivate -WorkerScript { param($N) Get-ModPrivate -N $N } -ResultHandler { param($r) $out.Add($r) }.GetNewClosure()
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ N = 5 }) -SharedFunctionNames Get-ModPrivate -WorkerScript { param($N) Get-ModPrivate -N $N } -ResultHandler { param($r) $out.Add($r) }.GetNewClosure()
     'module private=' + ($out -join ',')
 }
 Export-ModuleMember -Function Invoke-ModWork
@@ -2409,7 +2409,7 @@ if (Test-HarnessSection 'AA' "callbacks inside a worker, and drives made inside 
 # their pk-prefixed names keep them out of a closure-less callback's way.
 Reset-Harness
 $workerOut = [System.Collections.Generic.List[object]]::new()
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ CmdExe = $cmdExe })) -ResultHandler { param($r) $workerOut.Add($r) }.GetNewClosure() -WorkerScript {
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ CmdExe = $cmdExe })) -ResultHandler { param($r) $workerOut.Add($r) }.GetNewClosure() -WorkerScript {
     param($CmdExe)
     # Every variable name visible from where this runs, up the scope chain.
     $probe = {
@@ -2541,7 +2541,7 @@ Test-Assert ($fileNoDrive -eq 5) ("and so does a FilePath with no drive (" + $fi
 Reset-Harness
 $poll = @{ Count = 0 }
 $softOut = [System.Collections.Generic.List[object]]::new()
-$softRun = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -WorkerScript {
+$softRun = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 })) -WorkerScript {
     param([int]$Id)
     for ($i = 0; $i -lt 100; $i++) { if (Test-PkCancelRequested) { break }; [System.Threading.Thread]::Sleep(50) }
     [System.Threading.Thread]::Sleep(500)
@@ -2579,7 +2579,7 @@ Test-Assert ($bestPerProgram -lt 90) ("short programs aren't held back by the po
 $bestPerJob = [double]::MaxValue
 for ($try = 0; $try -lt 3 -and $bestPerJob -ge 70; $try++) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(foreach ($i in 1..20) { @{ Id = $i } })) -WorkerScript {
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(foreach ($i in 1..20) { @{ Id = $i } })) -WorkerScript {
         param([int]$Id)
         $spin = [System.Diagnostics.Stopwatch]::StartNew()
         while ($spin.ElapsedMilliseconds -lt 20) { }
@@ -2605,7 +2605,7 @@ $wideCommands = foreach ($i in 1..70) { @{ FilePath = $pingExe; Arguments = '-n 
 $wide = Invoke-PkProcessBatch -Commands $wideCommands -MaxConcurrent 70
 $wideOk = @($wide.Results | Where-Object { $_.ExitCode -eq 0 }).Count
 Test-Assert ($wideOk -eq 70) "70 programs at once all finish ($wideOk ok)"
-$wideRun = Invoke-PkRunspaceJobs -MaxParallel 70 -JobParams (New-JobList -Jobs @(foreach ($i in 1..70) { @{ Id = $i } })) -WorkerScript {
+$wideRun = Invoke-PkRunspaceBatch -MaxConcurrent 70 -JobParams (New-JobList -Jobs @(foreach ($i in 1..70) { @{ Id = $i } })) -WorkerScript {
     param([int]$Id)
     [System.Threading.Thread]::Sleep(500)
     return $Id
@@ -2631,7 +2631,7 @@ $turnLog = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 $turnJobs = New-JobList -Jobs @(
     @{ Tag = 'A'; DelayMs = 0; Budget = $turnBudget; Log = $turnLog; Exe = $cmdExe },
     @{ Tag = 'B'; DelayMs = 300; Budget = $turnBudget; Log = $turnLog; Exe = $cmdExe })
-$null = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams $turnJobs -ResultHandler { param($r) } -WorkerScript {
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams $turnJobs -ResultHandler { param($r) } -WorkerScript {
     param([string]$Tag, [int]$DelayMs, [System.Threading.SemaphoreSlim]$Budget, $Log, [string]$Exe)
     [System.Threading.Thread]::Sleep($DelayMs)
     $feed = @{ Given = $false }
@@ -2647,7 +2647,7 @@ Test-Assert ($turnOrder.Length -eq 60 -and $turnFirstB -ge 0 -and $turnFirstB -l
 
 # The same loop inside a worker, where the wait helper is a plain copy.
 $workerWait = [System.Collections.Generic.List[object]]::new()
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ CmdExe = $cmdExe })) -WorkerScript {
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ CmdExe = $cmdExe })) -WorkerScript {
     param([string]$CmdExe)
     $inner = Invoke-PkProcessBatch -Commands @(@{ FilePath = $CmdExe; Arguments = '/d /c exit 0' }, @{ FilePath = $CmdExe; Arguments = '/d /c ping -n 2 127.0.0.1 >nul' }) -MaxConcurrent 2
     return @($inner.Results | Where-Object { $_.ExitCode -eq 0 }).Count
@@ -2774,7 +2774,7 @@ Reset-Harness
 # Inside a worker, where the helpers are plain copies and a plain callback sees
 # the kit's frames: it must read the worker's own $TimeoutSeconds.
 $limitWorker = [System.Collections.Generic.List[object]]::new()
-$limitOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ PingExe = $pingExe })) -ResultHandler { param($r) $limitWorker.Add($r) }.GetNewClosure() -WorkerScript {
+$limitOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ PingExe = $pingExe })) -ResultHandler { param($r) $limitWorker.Add($r) }.GetNewClosure() -WorkerScript {
     param([string]$PingExe)
     $TimeoutSeconds = 99
     $seen = @{ Value = $null }
@@ -2881,7 +2881,7 @@ Test-Assert ((Get-StartMessageCount "*ProcessDispatch: a job couldn't start:*Tim
 
 Reset-Harness
 $collapseWorker = [System.Collections.Generic.List[object]]::new()
-$collapseOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Missing = $missing })) -ResultHandler { param($r) $collapseWorker.Add($r) }.GetNewClosure() -WorkerScript {
+$collapseOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Missing = $missing })) -ResultHandler { param($r) $collapseWorker.Add($r) }.GetNewClosure() -WorkerScript {
     param([string]$Missing)
     $batch = Invoke-PkProcessBatch -Commands @(@{ FilePath = $Missing }, @{ FilePath = $Missing }, @{ FilePath = $Missing }) -MaxConcurrent 2
     return @{ Failed = @($batch.Results | Where-Object { $_.StartError }).Count }
@@ -3084,7 +3084,7 @@ if ($compiled) {
     # Inside a worker, where the kit's functions are plain copies.
     Reset-Harness
     $argWorker = [System.Collections.Generic.List[object]]::new()
-    $argOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Exe = $argvExe })) -ResultHandler { param($r) $argWorker.Add($r) }.GetNewClosure() -WorkerScript {
+    $argOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Exe = $argvExe })) -ResultHandler { param($r) $argWorker.Add($r) }.GetNewClosure() -WorkerScript {
         param([string]$Exe)
         $batch = Invoke-PkProcessBatch -Commands @(@{ FilePath = $Exe; Arguments = @('two words', 'x') }) -MaxConcurrent 1
         return @{ Stdout = $batch.Results[0].Stdout; StartError = $batch.Results[0].StartError }
@@ -3104,8 +3104,8 @@ if (Test-HarnessSection 'AF' "parameter handling: advanced functions, aliases, t
 $simpleFunctions = @($publicFunctions | Where-Object { -not (Get-Command $_).CmdletBinding })
 Test-Assert ($simpleFunctions.Count -eq 0) ("every public function rejects unknown arguments (not: " + ($simpleFunctions -join ', ') + ")")
 $threw = $null
-try { $null = Initialize-ParallelKit -MaxParallel 4 } catch { $threw = [string]$_ }
-Test-Assert ($threw -like '*MaxParallel*') "Initialize-ParallelKit -MaxParallel (the engine's name) is an error, not ignored"
+try { $null = Initialize-ParallelKit -AbortTimeoutSeconds 4 } catch { $threw = [string]$_ }
+Test-Assert ($threw -like '*AbortTimeoutSeconds*') "Initialize-ParallelKit -AbortTimeoutSeconds (an engine's parameter) is an error, not ignored"
 $threw = $null
 try { $null = Test-PkAbortSignal 'extra' } catch { $threw = [string]$_ }
 Test-Assert ($null -ne $threw) "Test-PkAbortSignal refuses an argument it doesn't take"
@@ -3121,34 +3121,47 @@ $threw = $null
 try { $null = Invoke-PkProcessBatch -Commands @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) -MaxConcurrent 0 } catch { $threw = [string]$_ }
 Test-Assert ($threw -like 'Invoke-PkProcessBatch:*') ("the batch's own -MaxConcurrent error names the batch (" + $threw + ")")
 
-# The concurrency and abort-wait names work on every engine.
+# The concurrency and abort-wait names are the same on every engine, and each
+# has only the one name.
 Reset-Harness
-$aliasBatchParams = @{ Commands = @(@{ FilePath = $cmdExe; Arguments = '/c exit 3' }); MaxParallel = 2; DrainTimeoutSeconds = 5 }
-$aliasBatch = $null
-try { $aliasBatch = Invoke-PkProcessBatch @aliasBatchParams } catch { Write-Host "  batch alias threw: $_" }
-Test-Assert ($null -ne $aliasBatch -and $aliasBatch.Results[0].ExitCode -eq 3) "the batch takes -MaxParallel and -DrainTimeoutSeconds"
-$aliasRunParams = @{ WorkerScript = { param($Id) $Id * 2 }; JobParams = (New-JobList -Jobs @(@{ Id = 21 })); MaxConcurrent = 2; AbortTimeoutSeconds = 5 }
-$aliasRunResults = [System.Collections.Generic.List[object]]::new()
-try { $null = Invoke-PkRunspaceJobs @aliasRunParams -ResultHandler { param($r) $aliasRunResults.Add($r) }.GetNewClosure() } catch { Write-Host "  runspace alias threw: $_" }
-Test-Assert ($aliasRunResults.Count -eq 1 -and $aliasRunResults[0] -eq 42) "Invoke-PkRunspaceJobs takes -MaxConcurrent and -AbortTimeoutSeconds"
-$aliasFeed = @{ Given = $false }
-$aliasDispatch = $null
+$oldNames = foreach ($engine in 'Invoke-PkProcessBatch', 'Invoke-PkProcessDispatch', 'Invoke-PkRunspaceBatch') {
+    $engineParams = (Get-Command $engine).Parameters
+    foreach ($name in 'MaxConcurrent', 'AbortTimeoutSeconds') {
+        if (-not $engineParams.ContainsKey($name)) { $engine + ' has no -' + $name }
+        elseif ($engineParams[$name].Aliases.Count -gt 0) { $engine + ' -' + $name + ' has aliases' }
+    }
+}
+Test-Assert (@($oldNames).Count -eq 0) ("every engine takes -MaxConcurrent and -AbortTimeoutSeconds, with no aliases (" + ($oldNames -join '; ') + ")")
+$threw = $null
+try { $null = Invoke-PkRunspaceBatch -MaxParallel 1 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) $Id } } catch { $threw = [string]$_ }
+Test-Assert ($threw -like "*parameter name 'MaxParallel'*") ("the old name -MaxParallel is an error (" + $threw + ")")
+Test-Assert ($null -eq (Get-Command Invoke-PkRunspaceJobs -ErrorAction SilentlyContinue)) "Invoke-PkRunspaceJobs, the old name of Invoke-PkRunspaceBatch, is gone"
+$sameNameBatchParams = @{ Commands = @(@{ FilePath = $cmdExe; Arguments = '/c exit 3' }); MaxConcurrent = 2; AbortTimeoutSeconds = 5 }
+$sameNameBatch = $null
+try { $sameNameBatch = Invoke-PkProcessBatch @sameNameBatchParams } catch { Write-Host "  batch threw: $_" }
+Test-Assert ($null -ne $sameNameBatch -and $sameNameBatch.Results[0].ExitCode -eq 3) "the batch takes -MaxConcurrent and -AbortTimeoutSeconds"
+$sameNameRunParams = @{ WorkerScript = { param($Id) $Id * 2 }; JobParams = (New-JobList -Jobs @(@{ Id = 21 })); MaxConcurrent = 2; AbortTimeoutSeconds = 5 }
+$sameNameRunResults = [System.Collections.Generic.List[object]]::new()
+try { $null = Invoke-PkRunspaceBatch @sameNameRunParams -ResultHandler { param($r) $sameNameRunResults.Add($r) }.GetNewClosure() } catch { Write-Host "  runspace batch threw: $_" }
+Test-Assert ($sameNameRunResults.Count -eq 1 -and $sameNameRunResults[0] -eq 42) "Invoke-PkRunspaceBatch takes -MaxConcurrent and -AbortTimeoutSeconds"
+$sameNameFeed = @{ Given = $false }
+$sameNameDispatch = $null
 try {
-    $aliasDispatch = Invoke-PkProcessDispatch -MaxParallel 1 -DrainTimeoutSeconds 5 `
-        -GroupProvider { if ($aliasFeed.Given) { return $null }; $aliasFeed.Given = $true; return 'g' }.GetNewClosure() `
+    $sameNameDispatch = Invoke-PkProcessDispatch -MaxConcurrent 1 -AbortTimeoutSeconds 5 `
+        -GroupProvider { if ($sameNameFeed.Given) { return $null }; $sameNameFeed.Given = $true; return 'g' }.GetNewClosure() `
         -JobBuilder { param($g) return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }.GetNewClosure() `
         -JobFinalize { param($job, $q) $null = Complete-PkProcess -Job $job }
-} catch { Write-Host "  dispatcher alias threw: $_" }
-Test-Assert ($null -ne $aliasDispatch -and $aliasDispatch.GroupResults.Count -eq 1) "the dispatcher takes -MaxParallel and -DrainTimeoutSeconds"
+} catch { Write-Host "  dispatcher threw: $_" }
+Test-Assert ($null -ne $sameNameDispatch -and $sameNameDispatch.GroupResults.Count -eq 1) "the dispatcher takes -MaxConcurrent and -AbortTimeoutSeconds"
 
 # -CheckWorkerSafety: on unless turned off, however it's passed.
 $unsafeWorker = { param($Id) $null = [Func[int]]{ 1 } }
 $threw = $false
-try { $null = Invoke-PkRunspaceJobs -WorkerScript $unsafeWorker -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxParallel 1 } catch { $threw = ($_.ToString() -like '*Func*') }
+try { $null = Invoke-PkRunspaceBatch -WorkerScript $unsafeWorker -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxConcurrent 1 } catch { $threw = ($_.ToString() -like '*Func*') }
 Test-Assert $threw "the worker-safety check is on when -CheckWorkerSafety isn't given"
 $safetyOff = @{ CheckWorkerSafety = $false }
 $out = $null
-try { $out = Invoke-PkRunspaceJobs -WorkerScript $unsafeWorker -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxParallel 1 @safetyOff } catch { Write-Host "  splatted opt-out threw: $_" }
+try { $out = Invoke-PkRunspaceBatch -WorkerScript $unsafeWorker -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -MaxConcurrent 1 @safetyOff } catch { Write-Host "  splatted opt-out threw: $_" }
 Test-Assert ($null -ne $out -and $out.CrashedCount -eq 0) "a splatted CheckWorkerSafety = `$false turns it off"
 Reset-Harness
 Write-Host ""
@@ -3231,7 +3244,7 @@ $stopWatch = [System.Diagnostics.Stopwatch]::StartNew()
 $stopPoll = { if ($stopWatch.Elapsed.TotalSeconds -ge 1 -and (Get-LimitPingCount 46) -ge 2) { $stopCts.Cancel() } elseif ($stopWatch.Elapsed.TotalSeconds -ge 15) { $stopCts.Cancel() } }.GetNewClosure()
 $stopOut = $null
 try {
-    $stopOut = Invoke-PkRunspaceJobs -MaxParallel 1 -Cts $stopCts -DrainTimeoutSeconds 1 -AbortWaitMessage '' -PollCallback $stopPoll `
+    $stopOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -Cts $stopCts -AbortTimeoutSeconds 1 -AbortWaitMessage '' -PollCallback $stopPoll `
         -JobParams (New-JobList -Jobs @(@{ Ping = $pingExe })) `
         -WorkerScript { param($Ping) $null = Invoke-PkProcessBatch -MaxConcurrent 2 -Commands @(@{ FilePath = $Ping; Arguments = '-n 46 127.0.0.1' }, @{ FilePath = $Ping; Arguments = '-n 46 127.0.0.1' }) }
 } catch { Write-Host "  force-stopped worker run threw: $_" }
@@ -3458,19 +3471,19 @@ $d = Invoke-KwDispatch -Extra @{ JobBuilder = { param($g) @{ FilePath = 'cmd.exe
 $kwOk = ($d.Done -eq 1 -and $d.Result.GroupResults.Count -eq 1); $kwDetail = "done " + $d.Done
 '@
     '-ResultHandler' = @'
-$o = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) 1; 2; 3 } -ResultHandler { param($r) $kwCount.N++; KEYWORD }
+$o = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) 1; 2; 3 } -ResultHandler { param($r) $kwCount.N++; KEYWORD }
 $kwOk = ($kwCount.N -eq 3 -and -not $o.Aborted); $kwDetail = "results " + $kwCount.N
 '@
     '-PollCallback' = @'
-$o = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param($Id) Start-Sleep -Milliseconds 300; $Id } -ResultHandler { param($r) $kwList.Add($r) } -PollCallback { $kwCount.N++; KEYWORD }
+$o = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param($Id) Start-Sleep -Milliseconds 300; $Id } -ResultHandler { param($r) $kwList.Add($r) } -PollCallback { $kwCount.N++; KEYWORD }
 $kwOk = ($kwList.Count -eq 2 -and $o.ForceStoppedCount -eq 0); $kwDetail = "results " + $kwList.Count
 '@
     '-NextJobProvider' = @'
-$o = Invoke-PkRunspaceJobs -MaxParallel 1 -NextJobProvider { $kwCount.N++; if ($kwCount.N -le 3) { return @{ Id = $kwCount.N } }; KEYWORD } -WorkerScript { param($Id) $Id } -ResultHandler { param($r) $kwList.Add($r) }
+$o = Invoke-PkRunspaceBatch -MaxConcurrent 1 -NextJobProvider { $kwCount.N++; if ($kwCount.N -le 3) { return @{ Id = $kwCount.N } }; KEYWORD } -WorkerScript { param($Id) $Id } -ResultHandler { param($r) $kwList.Add($r) }
 $kwOk = ($kwList.Count -eq 3); $kwDetail = "results " + $kwList.Count
 '@
     '-JobCrashedHandler' = @'
-$o = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param($Id) throw "boom" } -JobCrashedHandler { param($e) $kwCount.N++; KEYWORD }
+$o = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript { param($Id) throw "boom" } -JobCrashedHandler { param($e) $kwCount.N++; KEYWORD }
 $kwOk = ($kwCount.N -eq 2 -and $o.CrashedCount -eq 2); $kwDetail = "handler calls " + $kwCount.N + ", crashed " + $o.CrashedCount
 '@
     'message handler' = @'
@@ -3510,7 +3523,7 @@ foreach ($kwName in $kwCases.Keys) {
             # The warning names the parameter and the engine it was given to.
             $kwEngine = 'ProcessDispatch'
             if ($kwName -like '*(batch)') { $kwEngine = 'Invoke-PkProcessBatch' }
-            elseif ($kwName -in '-ResultHandler', '-PollCallback', '-NextJobProvider', '-JobCrashedHandler') { $kwEngine = 'Invoke-PkRunspaceJobs' }
+            elseif ($kwName -in '-ResultHandler', '-PollCallback', '-NextJobProvider', '-JobCrashedHandler') { $kwEngine = 'Invoke-PkRunspaceBatch' }
             $kwExpected = $kwEngine + ': ' + ($kwName -split ' ')[0] + " used 'continue' or 'break'"
             $kwWarned = ($null -ne $kwOut -and $kwOut.Warned -eq 1 -and $kwOut.Text.StartsWith($kwExpected))
         }
@@ -3550,7 +3563,7 @@ if (Test-HarnessSection 'AI' "a worker's non-terminating errors are recorded wit
 
 Reset-Harness
 $errOut = [System.Collections.Generic.List[object]]::new()
-$errRun = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) -WorkerScript {
+$errRun = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams (New-JobList -Jobs @(@{ Id = 1 }, @{ Id = 2 }, @{ Id = 3 })) -WorkerScript {
     param([int]$Id)
     if ($Id -eq 2) { Write-Error "soft two"; Write-Error "soft two again" }
     return $Id
@@ -3567,7 +3580,7 @@ Test-Assert ($errPrinted -eq 2) ("and are still printed (" + $errPrinted + ")")
 # A worker that writes an error and then throws: the error it wrote is
 # printed and recorded too, and the throw is a crash, not an Errors entry.
 Reset-Harness
-$errRun = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 7 })) -WorkerScript {
+$errRun = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 7 })) -WorkerScript {
     param([int]$Id)
     Write-Error "soft before the crash"
     throw "hard crash"
@@ -3579,7 +3592,7 @@ $errPrinted = @($script:messages | Where-Object { $_.Message -like 'Runspace err
 Test-Assert ($errRun.CrashedCount -eq 1 -and $errList.Count -eq 1 -and $errList[0].Job['Id'] -eq 7 -and ([string]$errList[0].Error) -like 'soft before the crash*' -and $errPrinted -eq 1) ("a crashed worker's earlier non-terminating error is printed and recorded (" + $errList.Count + " entries, printed " + $errPrinted + ")")
 
 # An empty job list returns the same shape.
-$errEmpty = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @() -WorkerScript { param($Id) }
+$errEmpty = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @() -WorkerScript { param($Id) }
 $errProp = $errEmpty.PSObject.Properties['Errors']
 Test-Assert ($null -ne $errProp -and @($errProp.Value).Count -eq 0) "an empty run has an empty Errors list"
 Reset-Harness
@@ -3658,7 +3671,7 @@ $threw = $null
 try { Write-PkMessage 'pk-level-bad' -Level Debug } catch { $threw = [string]$_ }
 Test-Assert ($threw -like '*Level*Debug*' -and (Get-StartMessageCount '*pk-level-bad*') -eq 0) ("an unknown -Level is an error (" + $threw + ")")
 Reset-Harness
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param($Id) Write-PkMessage 'pk-level-worker' -Level Warning }
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams (New-JobList -Jobs @(@{ Id = 1 })) -WorkerScript { param($Id) Write-PkMessage 'pk-level-worker' -Level Warning }
 $apiLevels = (@($script:messages | Where-Object { $_.Message -eq 'pk-level-worker' } | ForEach-Object { $_.Level }) -join ',')
 Test-Assert ($apiLevels -ceq 'Warn') ("and the same from a worker (" + $apiLevels + ")")
 
@@ -3870,7 +3883,7 @@ function Get-HarnessForceStopDrift {
         $steps = [System.Collections.Generic.List[string]]::new()
         $siblings = $loop.Parent.Statements
         $at = $siblings.IndexOf($loop)
-        if ($at -lt 1) { $problems.Add('nothing runs before the stop loop over ' + $list + ' (expected Stop-PkJobProcesses)'); continue }
+        if ($at -lt 1) { $problems.Add('nothing runs before the stop loop over ' + $list + ' (expected Stop-PkJobProcess)'); continue }
         $before = $siblings[$at - 1]
         $steps.Add((Get-HarnessCodeText -Text $before.Extent.Text).Replace($list, '$LIST'))
         $skipped = $false
@@ -3902,7 +3915,7 @@ function Get-HarnessUnguardedCallbacks {
     # this list. Invoke-PkRun's `& $ScriptBlock` is the run itself, not called
     # from a loop. Returns @{ Calls; Problems }.
     param([string]$Source)
-    $internal = @('$pkNewBatchResult', '$pkGetStartFailureCause', '$pkGetJobTimeLimit', '$pkGetJobMaxOutputChars', '$pkGetJobSwitch', '$pkStopExitedJobTree', '$pkReportStartFailure', '$pkStartProcessCore', '$pkWriteCallbackLoopWarning', '$pkWriteMessage', '$pkCompleteProcess')
+    $internal = @('$pkNewBatchResult', '$pkGetStartFailureCause', '$pkGetJobTimeLimit', '$pkGetJobOutputLimit', '$pkGetJobSwitch', '$pkStopExitedJobTree', '$pkReportStartFailure', '$pkStartProcessCore', '$pkWriteCallbackLoopWarning', '$pkWriteMessage', '$pkCompleteProcess')
     $problems = [System.Collections.Generic.List[string]]::new()
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$errors)
@@ -4065,7 +4078,7 @@ $growthCases = [ordered]@{
     'Start-PkProcess'                          = @{ Measured = 100; Run = { $s = Start-PkProcess -FilePath $cmdExe -Arguments '/d /c exit 0'; $null = Complete-PkProcess $s -Dispose } }
     'Start-PkProcess, Process.Start fallback'  = @{ Measured = 100; Fallback = $true; Run = { $s = Start-PkProcess -FilePath $cmdExe -Arguments '/d /c exit 0'; $null = Complete-PkProcess $s -Dispose } }
     'Invoke-PkProcessBatch'                    = @{ Measured = 60; Run = { $null = Invoke-PkProcessBatch -MaxConcurrent 2 -Commands @(@{ FilePath = $cmdExe; Arguments = '/d /c exit 0' }, @{ FilePath = $cmdExe; Arguments = '/d /c exit 0' }) } }
-    'Invoke-PkRunspaceJobs'                    = @{ Measured = 80; SkipHandles = $true; Run = { $null = Invoke-PkRunspaceJobs -WorkerScript { param([int]$Id) $Id } -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -MaxParallel 2 } }
+    'Invoke-PkRunspaceBatch'                    = @{ Measured = 80; SkipHandles = $true; Run = { $null = Invoke-PkRunspaceBatch -WorkerScript { param([int]$Id) $Id } -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -MaxConcurrent 2 } }
 }
 foreach ($growthName in $growthCases.Keys) {
     $growthCase = $growthCases[$growthName]
@@ -4287,7 +4300,7 @@ foreach ($rsName in 'ResultHandler', 'PollCallback', 'NextJobProvider') {
     Reset-Harness
     $seen = [System.Collections.Concurrent.ConcurrentDictionary[int, string]]::new()
     $st = @{ Calls = 0; Running = -1 }
-    $p = @{ WorkerScript = $rsWorker; MaxParallel = 3 }
+    $p = @{ WorkerScript = $rsWorker; MaxConcurrent = 3 }
     switch ($rsName) {
         'ResultHandler' {
             # Job 1 returns at once, while jobs 2 and 3 run on.
@@ -4304,7 +4317,7 @@ foreach ($rsName in 'ResultHandler', 'PollCallback', 'NextJobProvider') {
     }
     $rsError = $null
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try { $null = Invoke-PkRunspaceJobs @p } catch { $rsError = [string]$_ }
+    try { $null = Invoke-PkRunspaceBatch @p } catch { $rsError = [string]$_ }
     $sw.Stop()
     # The pool closes in the background once the stopped workers have ended.
     for ($t = 0; $t -lt 60 -and @(Get-Runspace).Count -gt $rsBaseline; $t++) { Start-Sleep -Milliseconds 50 }
@@ -4371,7 +4384,7 @@ foreach ($njCase in 'two jobs', 'job then null') {
     $njProvider = { $nj.Calls++; if ($nj.Calls -gt 1) { return $null }; @{ Id = 1 }; return @{ Id = 2 } }.GetNewClosure()
     # A second call (only reached if the first didn't end the run) gives job 3, then the end.
     if ($njCase -eq 'job then null') { $njProvider = { $nj.Calls++; if ($nj.Calls -gt 2) { return $null }; if ($nj.Calls -eq 2) { return @{ Id = 3 } }; @{ Id = 1 }; return $null }.GetNewClosure() }
-    $null = Invoke-PkRunspaceJobs -WorkerScript { param([int]$Id) $Id } -NextJobProvider $njProvider -MaxParallel 1 -ResultHandler { param($r) $njRan.Add($r) }.GetNewClosure()
+    $null = Invoke-PkRunspaceBatch -WorkerScript { param([int]$Id) $Id } -NextJobProvider $njProvider -MaxConcurrent 1 -ResultHandler { param($r) $njRan.Add($r) }.GetNewClosure()
     $njWarned = @($script:messages | Where-Object { $_.Message -like '*-NextJobProvider*' -and $_.Level -eq 'Warn' }).Count
     $njExpected = '2'
     if ($njCase -eq 'job then null') { $njExpected = '' }
@@ -4402,7 +4415,7 @@ $tlCases = [ordered]@{
     'Invoke-PkProcessDispatch -TimeoutSeconds Infinity'  = @{ Expect = 'Invoke-PkProcessDispatch: -TimeoutSeconds'; Run = { $null = Invoke-PkProcessDispatch @tlDispatch -TimeoutSeconds ([double]::PositiveInfinity) } }
     'Invoke-PkProcessBatch -AbortTimeoutSeconds -5'      = @{ Expect = 'Invoke-PkProcessBatch: -AbortTimeoutSeconds'; Run = { $null = Invoke-PkProcessBatch -Commands @($tlJob) -AbortTimeoutSeconds -5 } }
     'Invoke-PkProcessDispatch -AbortTimeoutSeconds -5'   = @{ Expect = 'Invoke-PkProcessDispatch: -AbortTimeoutSeconds'; Run = { $null = Invoke-PkProcessDispatch @tlDispatch -AbortTimeoutSeconds -5 } }
-    'Invoke-PkRunspaceJobs -DrainTimeoutSeconds -5'      = @{ Expect = 'Invoke-PkRunspaceJobs: -DrainTimeoutSeconds'; Run = { $null = Invoke-PkRunspaceJobs -WorkerScript { param($Id) $Id } -JobParams @(@{ Id = 1 }) -MaxParallel 1 -DrainTimeoutSeconds -5 } }
+    'Invoke-PkRunspaceBatch -AbortTimeoutSeconds -5'      = @{ Expect = 'Invoke-PkRunspaceBatch: -AbortTimeoutSeconds'; Run = { $null = Invoke-PkRunspaceBatch -WorkerScript { param($Id) $Id } -JobParams @(@{ Id = 1 }) -MaxConcurrent 1 -AbortTimeoutSeconds -5 } }
     'Invoke-PkProcessWithTimeout -StreamTimeoutMs -1'    = @{ Expect = 'Invoke-PkProcessWithTimeout: -StreamTimeoutMs'; Run = { $null = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/d /c exit 0' -StreamTimeoutMs -1 } }
     'Complete-PkProcess -StreamTimeoutMs -1'             = @{ Expect = 'Complete-PkProcess: -StreamTimeoutMs'; Started = $true; Run = { param($s) $null = Complete-PkProcess $s -StreamTimeoutMs -1 } }
     'Wait-PkProcess -TimeoutMs -1'                       = @{ Expect = 'Wait-PkProcess: -TimeoutMs'; Started = $true; Run = { param($s) $null = Wait-PkProcess -Process $s['Proc'] -TimeoutMs -1 } }
@@ -4426,9 +4439,9 @@ try {
     $null = Wait-PkProcess -Process $s['Proc'] -TimeoutMs 5000
     $null = Complete-PkProcess $s -StreamTimeoutMs 0 -Dispose
     $null = Invoke-PkProcessBatch -Commands @($tlJob) -AbortTimeoutSeconds 0 -TimeoutSeconds 0
-    $null = Invoke-PkRunspaceJobs -WorkerScript { param($Id) $Id } -JobParams @(@{ Id = 1 }) -MaxParallel 1 -DrainTimeoutSeconds 0
+    $null = Invoke-PkRunspaceBatch -WorkerScript { param($Id) $Id } -JobParams @(@{ Id = 1 }) -MaxConcurrent 1 -AbortTimeoutSeconds 0
 } catch { $tlZero = $_.ToString() }
-Test-Assert ($null -eq $tlZero) ("0 is still accepted for -TimeoutMs, -StreamTimeoutMs, -AbortTimeoutSeconds, -DrainTimeoutSeconds and -TimeoutSeconds (error: " + $tlZero + ")")
+Test-Assert ($null -eq $tlZero) ("0 is still accepted for -TimeoutMs, -StreamTimeoutMs, -AbortTimeoutSeconds and -TimeoutSeconds (error: " + $tlZero + ")")
 Write-Host ""
 }
 
@@ -4444,7 +4457,7 @@ $tkKit = Get-Module ParallelKit
 $tkIds = [int[]](1000000..1002999)
 $tkLimit = 32000 - (Join-Path $env:SystemRoot 'System32\taskkill.exe').Length
 $tkLists = $null
-try { $tkLists = & $tkKit Split-PkTaskkillArguments -Ids $tkIds -MaxLength $tkLimit } catch { $tkLists = @() }   # a list returned whole: assigned, not wrapped
+try { $tkLists = & $tkKit Split-PkTaskkillArgumentList -Ids $tkIds -MaxLength $tkLimit } catch { $tkLists = @() }   # a list returned whole: assigned, not wrapped
 $tkSeen = @{}
 $tkTooLong = 0
 foreach ($line in $tkLists) {
@@ -4930,26 +4943,26 @@ Reset-Harness
 $bcRan = [System.Collections.Generic.List[object]]::new()
 $bcError = $null
 try {
-    $null = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams @(@{ Name = 'a'; Id = 1 }, @{ Id = 2 }) -WorkerScript { param([Parameter(Mandatory)][string]$Name, $Id) $Id } -ResultHandler { param($r) $bcRan.Add($r) }.GetNewClosure()
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Name = 'a'; Id = 1 }, @{ Id = 2 }) -WorkerScript { param([Parameter(Mandatory)][string]$Name, $Id) $Id } -ResultHandler { param($r) $bcRan.Add($r) }.GetNewClosure()
 } catch { $bcError = [string]$_ }
 Test-Assert ($bcError -match "job 1 doesn't supply 'Name'" -and $bcError -match 'Nothing was started' -and $bcRan.Count -eq 0) ("-JobParams: a job missing a mandatory parameter is refused before anything starts (" + $bcError + "; ran " + $bcRan.Count + ")")
 # The same for a -NextJobProvider job, as it arrives.
 $bcFeed = [System.Collections.Generic.Queue[hashtable]]::new(); $bcFeed.Enqueue(@{ Name = 'a' }); $bcFeed.Enqueue(@{ Other = 1 })
 $bcError = $null
 try {
-    $null = Invoke-PkRunspaceJobs -MaxParallel 1 -NextJobProvider { if ($bcFeed.Count -gt 0) { return $bcFeed.Dequeue() }; return $null }.GetNewClosure() -WorkerScript { param([Parameter(Mandatory)][string]$Name, $Other) $Name }
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -NextJobProvider { if ($bcFeed.Count -gt 0) { return $bcFeed.Dequeue() }; return $null }.GetNewClosure() -WorkerScript { param([Parameter(Mandatory)][string]$Name, $Other) $Name }
 } catch { $bcError = [string]$_ }
 Test-Assert ($bcError -match "doesn't supply 'Name'") ("-NextJobProvider: a job missing a mandatory parameter is refused as it arrives (" + $bcError + ")")
 # A case-sensitive hashtable's 'name' binds to $Name, so it isn't missing.
 $bcJob = [hashtable]::new(); $bcJob['name'] = 'a'
 $bcOut = $null; $bcError = $null
-try { $bcOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(,$bcJob) -WorkerScript { param([Parameter(Mandatory)][string]$Name) $Name } } catch { $bcError = [string]$_ }
+try { $bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(,$bcJob) -WorkerScript { param([Parameter(Mandatory)][string]$Name) $Name } } catch { $bcError = [string]$_ }
 Test-Assert ($null -eq $bcError -and $null -ne $bcOut -and $bcOut.Errors.Count -eq 0) ("a mandatory parameter supplied in another case, in a case-sensitive hashtable, isn't counted as missing (" + $bcError + ")")
 # Not refused: a mandatory CancelToken (the kit supplies it), Mandatory =
 # $false, and parameter sets (which parameters are needed depends on the set).
-$bcOut = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams @(@{ Id = 1 }) -WorkerScript { param([Parameter(Mandatory)][System.Threading.CancellationToken]$CancelToken, [Parameter(Mandatory = $false)]$Opt, $Id) $Id }
+$bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 1 }) -WorkerScript { param([Parameter(Mandatory)][System.Threading.CancellationToken]$CancelToken, [Parameter(Mandatory = $false)]$Opt, $Id) $Id }
 Test-Assert ($bcOut.Errors.Count -eq 0) ("a mandatory CancelToken and Mandatory = `$false aren't counted as missing (" + $bcOut.Errors.Count + " errors)")
-$bcOut = Invoke-PkRunspaceJobs -MaxParallel 2 -JobParams @(@{ A = 1 }) -WorkerScript { param([Parameter(Mandatory, ParameterSetName = 'A')]$A, [Parameter(Mandatory, ParameterSetName = 'B')]$B) $A }
+$bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ A = 1 }) -WorkerScript { param([Parameter(Mandatory, ParameterSetName = 'A')]$A, [Parameter(Mandatory, ParameterSetName = 'B')]$B) $A }
 Test-Assert ($bcOut.Errors.Count -eq 0) ("a worker with parameter sets isn't refused for the other set's mandatory parameter (" + $bcOut.Errors.Count + " errors)")
 
 # A code page read from a CSV or config file is a string.
@@ -5039,7 +5052,7 @@ try {
     # Inside a worker the kit isn't a module: the default poll still carries
     # the limit it was given.
     $bdRes = [System.Collections.Generic.List[object]]::new()
-    $bdOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @(@{ Cmd = $cmdExe }) -ResultHandler { param($r) $bdRes.Add($r) }.GetNewClosure() -WorkerScript {
+    $bdOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Cmd = $cmdExe }) -ResultHandler { param($r) $bdRes.Add($r) }.GetNewClosure() -WorkerScript {
         param($Cmd)
         $wsw = [System.Diagnostics.Stopwatch]::StartNew()
         $wb = Invoke-PkProcessBatch -StreamTimeoutMs 1000 -Commands @(@{ FilePath = $Cmd; Arguments = '/d /c echo held& start /b ping -n 9 -w 4321 127.0.0.1 >nul' })
@@ -5650,7 +5663,7 @@ try {
     # Inside a worker.
     Reset-Harness
     $bjWorker = [System.Collections.Generic.List[object]]::new()
-    $bjOut = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ Cmd = $cmdExe; Line = $bjHeld } -ResultHandler { param($r) $bjWorker.Add($r) }.GetNewClosure() -WorkerScript {
+    $bjOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ Cmd = $cmdExe; Line = $bjHeld } -ResultHandler { param($r) $bjWorker.Add($r) }.GetNewClosure() -WorkerScript {
         param([string]$Cmd, [string]$Line)
         $one = Invoke-PkProcessWithTimeout -FilePath $Cmd -Arguments $Line -KillTreeOnExit
         $batch = (Invoke-PkProcessBatch -Commands @(@{ FilePath = $Cmd; Arguments = $Line }) -KillTreeOnExit).Results[0]
@@ -5694,7 +5707,7 @@ try {
     $bkFindings = foreach ($i in 1..3) { (Test-PkWorkerSafety -WorkerScript $bkOnWorker).Count }
     $bkFirst = @($bkLookups | Where-Object { $_ -like '*-ListAvailable*' }).Count
     Test-Assert (($bkFindings -join ',') -eq '0,0,0' -and $bkFirst -eq 1) ("three checks of a worker using one module look it up once (findings " + ($bkFindings -join ',') + ", lookups " + $bkFirst + ")")
-    $bkRun = foreach ($i in 1..2) { (Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ Id = 1 } -WorkerScript $bkOnWorker).CrashedCount }
+    $bkRun = foreach ($i in 1..2) { (Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ Id = 1 } -WorkerScript $bkOnWorker).CrashedCount }
     $bkSecond = @($bkLookups | Where-Object { $_ -like '*-ListAvailable*' }).Count
     Test-Assert (($bkRun -join ',') -eq '0,0' -and $bkSecond -eq 1) ("and so do the runs after them (crashes " + ($bkRun -join ',') + ", lookups " + $bkSecond + ")")
 
@@ -5793,10 +5806,10 @@ $blClosureText = @($blFound | ForEach-Object { $_.Text }) -join '; '
 Test-Assert ($blPlainText -like '*$blPrefix*job value*' -and $blPlainText -notlike '*GetNewClosure*') ("the message says to pass it as a job value (" + $blPlainText + ")")
 Test-Assert ($blClosureText -like '*$blPrefix*GetNewClosure() doesn''t carry*job value*') ("and for a closure, that .GetNewClosure() doesn't carry variables into a worker (" + $blClosureText + ")")
 $blResults = [System.Collections.Generic.List[object]]::new(); $blThrew = ''
-try { $null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ Id = 1 } -WorkerScript $blPlain.GetNewClosure() -ResultHandler { param($r) $blResults.Add($r) }.GetNewClosure() } catch { $blThrew = [string]$_ }
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ Id = 1 } -WorkerScript $blPlain.GetNewClosure() -ResultHandler { param($r) $blResults.Add($r) }.GetNewClosure() } catch { $blThrew = [string]$_ }
 Test-Assert ($blThrew -like '*worker-safety rules*$blPrefix*' -and $blResults.Count -eq 0) ("a closure worker that would lose its variable is refused before anything runs (results " + ($blResults -join ',') + ", error: " + $blThrew + ")")
 $blResults.Clear()
-$null = Invoke-PkRunspaceJobs -MaxParallel 1 -JobParams @{ Id = 1 } -WorkerScript $blPlain -CheckWorkerSafety:$false -ResultHandler { param($r) $blResults.Add($r) }.GetNewClosure()
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @{ Id = 1 } -WorkerScript $blPlain -CheckWorkerSafety:$false -ResultHandler { param($r) $blResults.Add($r) }.GetNewClosure()
 Test-Assert ($blResults.Count -eq 1 -and $blResults[0] -eq '[1]') ("with the check off it runs, and reads it as empty (" + ($blResults -join ',') + ")")
 Reset-Harness
 Write-Host ""

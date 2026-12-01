@@ -4,7 +4,7 @@
 # Each round runs 250 programs through Invoke-PkProcessBatch: quick ones,
 # ones that print more than a -MaxOutputChars cap, ones that leave a helper
 # holding their output past -StreamTimeoutMs, and ones killed at a time
-# limit. Then 100 runspace jobs through Invoke-PkRunspaceJobs. Helpers left
+# limit. Then 100 runspace jobs through Invoke-PkRunspaceBatch. Helpers left
 # holding output carry -w 4328 on their command line, and only those are
 # killed between rounds.
 #
@@ -74,7 +74,7 @@ try {
             $timedOut = @($b.Results | Where-Object { $_.TimedOut }).Count
             if (-not $Compat) { $capped = @($b.Results | Where-Object { $_.StdoutDroppedChars -gt 0 }).Count }
         }
-        if (-not $NoRunspace) { $rsErrors = (Invoke-PkRunspaceJobs -MaxParallel 8 -JobParams $jobParams -WorkerScript { param($Id) $Id * 2 }).Errors.Count }
+        if (-not $NoRunspace) { $rsErrors = (Invoke-PkRunspaceBatch -MaxConcurrent 8 -JobParams $jobParams -WorkerScript { param($Id) $Id * 2 }).Errors.Count }
         Stop-SoakHelpers
         $c = Get-SoakCounts
         $row = [pscustomobject]@{ Round = $r; Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); Handles = $c.Handles; Threads = $c.Threads; ManagedMB = $c.ManagedMB; PrivateMB = $c.PrivateMB; Bad = $bad; TimedOut = $timedOut; Capped = $capped; RunspaceErrors = $rsErrors }
