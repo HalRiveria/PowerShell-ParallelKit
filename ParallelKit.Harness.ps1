@@ -38,11 +38,12 @@ if ($AsModule) {
     $kitPath = Join-Path $moduleDir 'load.ps1'
     # This version: another may be installed.
     [System.IO.File]::WriteAllText($kitPath, 'Import-Module ParallelKit -RequiredVersion ' + $moduleVersion + "`r`n")
-    # Both put back at the end, for a run in a window that stays open.
+    # Put back at the end, for a run in a window that stays open. Not with a
+    # module analysis cache of its own: an empty one has every child process
+    # analyze every module installed, which took GitHub's 5.1 runner most of a
+    # minute each.
     $savedModulePath = $env:PSModulePath
-    $savedCachePath = $env:PSModuleAnalysisCachePath
     $env:PSModulePath = (Join-Path $moduleDir 'mods') + ';' + $savedModulePath
-    $env:PSModuleAnalysisCachePath = Join-Path $moduleDir 'ModuleAnalysisCache'
 }
 . $kitPath
 
@@ -5871,7 +5872,6 @@ function New-BmFile([string]$Name, [string]$Text) {
     return $path
 }
 $oldModulePath = $env:PSModulePath
-$oldCachePath = $env:PSModuleAnalysisCachePath
 try {
 
 # The same bytes every time, with LF or CRLF, and only the wrapper gone.
@@ -5940,7 +5940,6 @@ Test-Assert (@('PSEdition_Desktop', 'PSEdition_Core', 'Windows' | Where-Object {
 # Loaded in fresh processes, by name and by path: what a caller does with it.
 # -OnComplete and -ResultHandler are closures that call the kit's functions.
 $env:PSModulePath = $bmMods + ';' + $oldModulePath
-$env:PSModuleAnalysisCachePath = Join-Path $bmDir 'ModuleAnalysisCache'
 $bmUse = @'
 try {
     $tag = 'ok'
@@ -5997,7 +5996,6 @@ Test-Assert ($bmOtherBuild.Results[0].ExitCode -eq 0 -and $bmStaleOut -like '*re
 
 } finally {
     $env:PSModulePath = $oldModulePath
-    $env:PSModuleAnalysisCachePath = $oldCachePath
     Remove-Item -LiteralPath $bmDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host ""
@@ -6007,7 +6005,6 @@ Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
 if ($null -ne $moduleDir) {
     $env:PSModulePath = $savedModulePath
-    $env:PSModuleAnalysisCachePath = $savedCachePath
     Remove-Item -LiteralPath $moduleDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
