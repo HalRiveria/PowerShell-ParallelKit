@@ -22,7 +22,7 @@ try {
     Write-Log "kit loaded"
 
     $init = Initialize-ParallelKit
-    Write-Log ("Initialize-ParallelKit: AbortHandler=" + $init.AbortHandler + " ChildProcessJob=" + $init.ChildProcessJob + " ThreadPool=" + $init.ThreadPool)
+    Write-Log ("Initialize-ParallelKit: AbortHandler=" + $init.AbortHandler + " ChildProcessJob=" + $init.ChildProcessJob)
 
     $ping = Join-Path $env:SystemRoot 'System32\ping.exe'
     $seconds = 30
