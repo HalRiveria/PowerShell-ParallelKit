@@ -4168,6 +4168,20 @@ function Get-PkUndeclaredVariables {
     }
 }
 
+function Get-PkUnwrappedExpression {
+    # What's left of an expression without the parentheses, [scriptblock] casts
+    # and .GetNewClosure() calls around it, for finding a scriptblock inside.
+    param($Ast)
+    while ($true) {
+        if ($Ast -is [System.Management.Automation.Language.ParenExpressionAst]) { $Ast = $Ast.Pipeline; continue }
+        if ($Ast -is [System.Management.Automation.Language.PipelineAst] -and $Ast.PipelineElements.Count -eq 1) { $Ast = $Ast.PipelineElements[0]; continue }
+        if ($Ast -is [System.Management.Automation.Language.CommandExpressionAst]) { $Ast = $Ast.Expression; continue }
+        if ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.Name -match '^(System\.Management\.Automation\.)?scriptblock$') { $Ast = $Ast.Child; continue }
+        if ($Ast -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and [string]$Ast.Member.Extent.Text -eq 'GetNewClosure') { $Ast = $Ast.Expression; continue }
+        return $Ast
+    }
+}
+
 function Test-PkWorkerSafety {
     # .SYNOPSIS
     # Checks worker code against the worker rules without running it.
@@ -4317,10 +4331,10 @@ function Test-PkWorkerSafetyCore {
         }
 
         # The implicit form: a scriptblock literal, or a variable assigned one
-        # ({ }.GetNewClosure() included) anywhere in this code, passed to a
-        # method or constructor: $dict.GetOrAdd($k, { }),
-        # [System.Lazy[object]]::new($factory). .NET gets a delegate all the
-        # same. Matched by variable name, not flow. .ForEach()/.Where() take
+        # anywhere in this code, passed to a method or constructor:
+        # $dict.GetOrAdd($k, { }), [System.Lazy[object]]::new($factory). .NET
+        # gets a delegate all the same. Either can be wrapped (see
+        # Get-PkUnwrappedExpression). Matched by variable name, not flow. .ForEach()/.Where() take
         # real scriptblocks. Storage methods ($list.Add($sb),
         # $queue.Enqueue($sb)) make no delegate and aren't flagged, so a
         # collection typed to hold delegates (List[Func[object]]) isn't caught.
@@ -4330,10 +4344,7 @@ function Test-PkWorkerSafetyCore {
             $target = $assign.Left
             if ($target -is [System.Management.Automation.Language.ConvertExpressionAst]) { $target = $target.Child }
             if ($target -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
-            $rhs = $assign.Right
-            if ($rhs -is [System.Management.Automation.Language.PipelineAst] -and $rhs.PipelineElements.Count -eq 1) { $rhs = $rhs.PipelineElements[0] }
-            if ($rhs -is [System.Management.Automation.Language.CommandExpressionAst]) { $rhs = $rhs.Expression }
-            if ($rhs -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and [string]$rhs.Member.Extent.Text -eq 'GetNewClosure') { $rhs = $rhs.Expression }
+            $rhs = Get-PkUnwrappedExpression -Ast $assign.Right
             if ($rhs -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $null = $scriptBlockVars.Add($target.VariablePath.UserPath) }
         }
         foreach ($call in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
@@ -4343,6 +4354,7 @@ function Test-PkWorkerSafetyCore {
             if ($memberName -in $storageMethods) { continue }
             $passed = $null
             foreach ($argument in $call.Arguments) {
+                $argument = Get-PkUnwrappedExpression -Ast $argument
                 if ($argument -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $passed = 'a scriptblock' }
                 elseif ($argument -is [System.Management.Automation.Language.VariableExpressionAst] -and $scriptBlockVars.Contains($argument.VariablePath.UserPath)) {
                     $passed = ("the scriptblock in `$" + $argument.VariablePath.UserPath)
