@@ -1,0 +1,43 @@
+name: Soak
+
+# The soak test, before a release only: a version PR's branch is release/X.Y.
+# Also on a pull request that changes the test or this file, and by hand. Not a
+# required check, so an ordinary pull request doesn't wait for it.
+on:
+  push:
+    branches: ['release/**']
+  pull_request:
+    paths:
+      - 'Testing/soak/**'
+      - '.github/workflows/soak.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Soak
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Testing/soak/run.ps1
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Testing\soakun.ps1
+          exit $LASTEXITCODE
+
+  soak-pwsh:
+    name: Soak (PowerShell 7)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Testing/soak/run.ps1 under pwsh
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File .\Testing\soakun.ps1
+          exit $LASTEXITCODE
