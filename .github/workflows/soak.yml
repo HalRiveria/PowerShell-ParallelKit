@@ -26,7 +26,7 @@ jobs:
       - name: Run Testing/soak/run.ps1
         shell: powershell
         run: |
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Testing\soakun.ps1
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Testing\soak\run.ps1
           exit $LASTEXITCODE
 
   soak-pwsh:
@@ -39,5 +39,5 @@ jobs:
       - name: Run Testing/soak/run.ps1 under pwsh
         shell: pwsh
         run: |
-          & pwsh -NoProfile -ExecutionPolicy Bypass -File .\Testing\soakun.ps1
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File .\Testing\soak\run.ps1
           exit $LASTEXITCODE
