@@ -169,7 +169,7 @@ public static class PkState
 
     // Bump this, and the check after the type definitions, whenever any C#
     // in this file changes: a session keeps the types it compiled first.
-    public const int TypesVersion = 15;
+    public const int TypesVersion = 16;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from
     // worker runspaces, and List<T> is not safe for concurrent writers.
@@ -404,13 +404,20 @@ public sealed class PkStreamReadTask : Task<string>
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
     // Harness only: n >= 0 makes the Run after the next n throw, as one whose
-    // thread can't be created would; -1, the default, is off.
+    // thread can't be created would; -1, the default, is off. With
+    // TestFailRunDelayMs above 0, that Run waits that long before throwing, so
+    // a program that ends at once has exited by then.
     public static int TestFailRunAfter = -1;
+    public static int TestFailRunDelayMs = 0;
 
     // maxChars: 0 for no cap.
     public static PkStreamReadTask Run(TextReader reader, int maxChars)
     {
-        if (TestFailRunAfter >= 0 && Interlocked.Decrement(ref TestFailRunAfter) < 0) { throw new InvalidOperationException("Harness: a reader thread that can't start (TestFailRunAfter)."); }
+        if (TestFailRunAfter >= 0 && Interlocked.Decrement(ref TestFailRunAfter) < 0)
+        {
+            if (TestFailRunDelayMs > 0) { Thread.Sleep(TestFailRunDelayMs); }
+            throw new InvalidOperationException("Harness: a reader thread that can't start (TestFailRunAfter).");
+        }
         PkStreamReadTask task = new PkStreamReadTask(new Buffer(reader, maxChars));
         task.Start(TaskScheduler.Default);
         return task;
@@ -1085,7 +1092,7 @@ public static class PkChildProcessJob
 # A session that loaded another version keeps that one's compiled types. Say
 # so, rather than fail later with a missing-method error. Keep this number in
 # sync with [PkState]::TypesVersion.
-if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 15) {
+if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 16) {
     throw "ParallelKit: this PowerShell session already loaded a different version of the kit, and its compiled parts can't be swapped out. Close this window and start a new one."
 }
 
@@ -1830,7 +1837,12 @@ function Start-PkProcessCore {
     } catch {
         $reason = [string]$_
         if ($_.Exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $_.Exception.InnerException) { $reason = $_.Exception.InnerException.Message }
-        try { $null = Stop-PkProcessTree -Process $proc } catch { }   # best effort: the failed start below is what's reported
+        # Through its tree job first: that reaches what the program started
+        # even if it has exited already, which Stop-PkProcessTree passes over.
+        # The same steps as the dispatcher's start-failure catch.
+        try { if (-not [PkChildProcessJob]::KillTree($proc)) { $null = Stop-PkProcessTree -Process $proc } } catch { }   # best effort: the failed start below is what's reported
+        try { [PkChildProcessJob]::ReleaseTree($proc) } catch { }   # its tree job's handle, now rather than at garbage collection; nothing to report
+        try { $proc.Dispose() } catch { }   # the same, for the process handle
         # A reader whose task started ends when the pipe closes with the
         # program; one that didn't start is closed here.
         if ($null -eq $stdoutTask) { try { $stdout.Dispose() } catch { } }   # closing an unread pipe: nothing to report if it fails
@@ -2858,8 +2870,12 @@ function Invoke-PkProcessDispatchCore {
                 # starter started before throwing is killed first: nothing else
                 # tracks it. $pkStarting is cleared before the release, so the
                 # teardown can't release the slot again.
+                # Through its tree job first, which reaches what the program
+                # started even once it has exited (Stop-PkProcessTree passes
+                # over that). The same steps as Start-PkProcessCore's rollback.
                 if ($pkJob['Proc'] -is [System.Diagnostics.Process]) {
-                    try { $null = Stop-PkProcessTree -Process $pkJob['Proc'] } catch { }   # best effort; the failed start is still reported below
+                    try { if (-not [PkChildProcessJob]::KillTree($pkJob['Proc'])) { $null = Stop-PkProcessTree -Process $pkJob['Proc'] } } catch { }   # best effort; the failed start is still reported below
+                    try { [PkChildProcessJob]::ReleaseTree($pkJob['Proc']) } catch { }   # its tree job's handle, now rather than at garbage collection
                     try { $pkJob['Proc'].Dispose() } catch { }   # the failed start is reported either way
                 }
                 $pkStarting = $null
