@@ -40,7 +40,14 @@ if ($sources.Count -eq 0) { throw "Update-ParallelKitCSharp: no .cs files in '$s
 $kitBytes = [System.IO.File]::ReadAllBytes($kitPath)
 $hasBom = $kitBytes.Length -ge 3 -and $kitBytes[0] -eq 0xEF -and $kitBytes[1] -eq 0xBB -and $kitBytes[2] -eq 0xBF
 $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
-$kitText = $utf8.GetString($kitBytes, [int]$hasBom * 3, $kitBytes.Length - [int]$hasBom * 3)
+function Read-CSharpSourceText {
+    # Strict UTF-8, so a file saved in another encoding stops the run rather
+    # than being copied wrong.
+    param([byte[]]$Bytes, [int]$Skip, [string]$Name)
+    try { return $utf8.GetString($Bytes, $Skip, $Bytes.Length - $Skip) }
+    catch [System.Text.DecoderFallbackException] { throw ("Update-ParallelKitCSharp: " + $Name + " isn't valid UTF-8. Save it as UTF-8 and run this again.") }
+}
+$kitText = Read-CSharpSourceText -Bytes $kitBytes -Skip ([int]$hasBom * 3) -Name 'ParallelKit.ps1'
 $newline = if ($kitText.Contains("`r`n")) { "`r`n" } else { "`n" }
 
 $blockCount = [regex]::Matches($kitText, "(?m)^    Add-Type -TypeDefinition @'\r?$").Count
@@ -55,7 +62,7 @@ foreach ($source in $sources) {
     $pattern = "(?s)(if \(-not \(\[System\.Management\.Automation\.PSTypeName\]'" + [regex]::Escape($type) + "'\)\.Type\) \{\r?\n    Add-Type -TypeDefinition @'\r?\n)(.*?)(\r?\n'@ -Language CSharp\r?\n\})"
     $found = [regex]::Matches($updated, $pattern)
     if ($found.Count -ne 1) { throw ("Update-ParallelKitCSharp: expected one Add-Type block guarded by '" + $type + "' in ParallelKit.ps1 (for " + $source.Name + "), found " + $found.Count + ". The guard and the Add-Type line must keep the form shown at the top of this script.") }
-    $code = [System.IO.File]::ReadAllText($source.FullName, $utf8)
+    $code = Read-CSharpSourceText -Bytes ([System.IO.File]::ReadAllBytes($source.FullName)) -Skip 0 -Name $source.Name
     if ($code.Length -gt 0 -and $code[0] -eq [char]0xFEFF) { $code = $code.Substring(1) }
     $code = ($code -replace "\r\n", "`n") -replace "\n\z", ''
     # A line starting with '@ would end the here-string early.
@@ -87,8 +94,8 @@ $null = New-Item -ItemType Directory -Path $work
 $failed = [System.Collections.Generic.List[string]]::new()
 try {
     # The .NET Framework 4.x compiler, as Add-Type on 5.1 uses it.
-    $framework = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
-    $csc = Join-Path $env:SystemRoot ("Microsoft.NET\" + $framework + "\v4.0.30319\csc.exe")
+    $frameworkDir = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
+    $csc = Join-Path $env:SystemRoot ("Microsoft.NET\" + $frameworkDir + "\v4.0.30319\csc.exe")
     if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw "Update-ParallelKitCSharp: the .NET Framework compiler isn't at '$csc'. -Compile needs Windows with .NET Framework 4.x." }
     foreach ($source in $sources) {
         $out = & $csc /nologo /target:library /langversion:5 /warn:4 /warnaserror+ ("/out:" + (Join-Path $work ($source.BaseName + '.framework.dll'))) $source.FullName 2>&1
@@ -102,7 +109,7 @@ try {
     $dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $dotnet) { throw "Update-ParallelKitCSharp: -Compile needs the .NET SDK (dotnet) on PATH." }
     $runtime = (& $pwsh.Source -NoProfile -Command '[Environment]::Version.ToString(2)').Trim()
-    $framework = 'net' + $runtime
+    $targetFramework = 'net' + $runtime
     # Analyzer rules checked on top of the compiler's own warnings: ones about
     # real faults, all clean today. Left out on purpose: style rules, and ones
     # this code breaks deliberately (catch-all handlers that report the
@@ -132,10 +139,13 @@ try {
     <GlobalAnalyzerConfigFiles Include="rules.globalconfig" />
   </ItemGroup>
 </Project>
-'@).Replace('FRAMEWORK', $framework).Replace('SOURCE', [System.Security.SecurityElement]::Escape($source.FullName)))
+'@).Replace('FRAMEWORK', $targetFramework).Replace('SOURCE', $source.Name))
+        # A copy next to the project, included by its bare name: MSBuild reads
+        # characters such as % ; * $ in an item's path as its own syntax.
+        Copy-Item -LiteralPath $source.FullName -Destination $project
         $out = & $dotnet.Source build (Join-Path $project 'check.csproj') -nologo -v:q --disable-build-servers 2>&1
         if ($LASTEXITCODE -ne 0) { $failed.Add('dotnet ' + $source.Name); $out | ForEach-Object { Write-Host ("  " + $_) } }
-        else { Write-Host ("dotnet (" + $framework + ", LangVersion 5): " + $source.Name + " compiles with no warnings.") }
+        else { Write-Host ("dotnet (" + $targetFramework + ", LangVersion 5): " + $source.Name + " compiles with no warnings.") }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
