@@ -27,8 +27,16 @@ $kitPs1 = Join-Path $PSScriptRoot "ParallelKit.ps1"
 $kitPath = $kitPs1
 $kitSource = $kitPs1
 $moduleDir = $null
+function Get-HarnessModuleVersion {
+    # The module's version for a kit's: three parts, as the generator writes it
+    # in the manifest (4.0 is 4.0.0, 3.4.1 stays). Worked out here on its own,
+    # not read from a built manifest, so a build that gets it wrong fails.
+    param([string]$KitVersion)
+    if ($KitVersion -match '^\d+\.\d+$') { return $KitVersion + '.0' }
+    return $KitVersion
+}
 if ($AsModule) {
-    $moduleVersion = [regex]::Match([System.IO.File]::ReadAllText($kitPs1), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
+    $moduleVersion = Get-HarnessModuleVersion ([regex]::Match([System.IO.File]::ReadAllText($kitPs1), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value)
     $moduleDir = Join-Path $env:TEMP ("pk-harness-module-" + $PID)
     $moduleBuilt = Join-Path $moduleDir ('mods\ParallelKit\' + $moduleVersion)
     $global:LASTEXITCODE = 0
@@ -5862,6 +5870,9 @@ $bmDir = Join-Path $env:TEMP ("pk-harness-bm-" + $PID)
 $null = New-Item -ItemType Directory -Force -Path $bmDir
 $bmText = [System.IO.File]::ReadAllText($kitPs1)
 $bmVersion = [regex]::Match($bmText, '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
+# A version folder named after the manifest's version, as Install-Module makes:
+# Import-Module by name doesn't find the module in one that isn't.
+$bmModuleVersion = Get-HarnessModuleVersion $bmVersion
 
 function Get-BmBuildCommand([string]$Source, [string]$Out) {
     return @{ FilePath = $selfExe; Arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bmGenerator, '-SourcePath', $Source, '-OutputDirectory', $Out); Out = $Out }
@@ -5876,7 +5887,7 @@ try {
 
 # The same bytes every time, with LF or CRLF, and only the wrapper gone.
 $bmMods = Join-Path $bmDir 'mods'
-$bmBuilt = Join-Path $bmMods ('ParallelKit\' + $bmVersion)
+$bmBuilt = Join-Path $bmMods ('ParallelKit\' + $bmModuleVersion)
 $bmLf = New-BmFile 'lf.ps1' $bmText.Replace("`r`n", "`n")
 $bmCrlf = New-BmFile 'crlf.ps1' $bmText.Replace("`r`n", "`n").Replace("`n", "`r`n")
 $bmBuilds = Invoke-PkProcessBatch -MaxConcurrent 4 -Commands @((Get-BmBuildCommand $kitPs1 $bmBuilt), (Get-BmBuildCommand $kitPs1 (Join-Path $bmDir 'again')), (Get-BmBuildCommand $bmLf (Join-Path $bmDir 'lf')), (Get-BmBuildCommand $bmCrlf (Join-Path $bmDir 'crlf')))
@@ -5931,11 +5942,35 @@ foreach ($r in (Invoke-PkProcessBatch -MaxConcurrent 4 -Commands $bmCommands).Re
 Test-Assert ($bmMissed.Count -eq 0) ("a .ps1 that doesn't look as expected is refused with a message, writing nothing (" + $bmCases.Count + " cases; not: " + ($bmMissed -join '; ') + ")")
 
 # The manifest.
-$bmManifest = Test-ModuleManifest -Path (Join-Path $bmBuilt 'ParallelKit.psd1')
+# Test-ModuleManifest also checks the version folder is named after the
+# manifest's version, and throws if it isn't.
+$bmManifestError = ''
+try {
+    $bmManifest = Test-ModuleManifest -Path (Join-Path $bmBuilt 'ParallelKit.psd1') -ErrorAction Stop
+} catch {
+    $bmManifestError = [string]$_
+    $bmManifest = [pscustomobject]@{ Version = $null; ExportedFunctions = @{}; PowerShellVersion = $null; Tags = @(); Author = ''; Guid = [guid]::Empty }
+}
 $bmExported = @($bmManifest.ExportedFunctions.Keys)
 $bmDiffer = @($publicFunctions | Where-Object { $bmExported -notcontains $_ }) + @($bmExported | Where-Object { $publicFunctions -notcontains $_ })
-Test-Assert ($bmManifest.Version -eq [version]$bmVersion -and $bmDiffer.Count -eq 0 -and $bmManifest.PowerShellVersion -eq [version]'5.1') ("its manifest is valid, with the kit's version and public functions (" + $bmManifest.Version + "; differ: " + ($bmDiffer -join ', ') + ")")
+if ($bmManifestError) { $bmDiffer = @('none read: ' + $bmManifestError) }
+Test-Assert ($bmManifestError -eq '' -and $bmManifest.Version -eq [version]$bmModuleVersion -and $bmDiffer.Count -eq 0 -and $bmManifest.PowerShellVersion -eq [version]'5.1') ("its manifest is valid, with the kit's version and public functions, in a folder named after its version (" + $bmManifest.Version + "; differ: " + ($bmDiffer -join ', ') + ")")
 Test-Assert (@('PSEdition_Desktop', 'PSEdition_Core', 'Windows' | Where-Object { $bmManifest.Tags -notcontains $_ }).Count -eq 0 -and $bmManifest.Author -eq 'HalRiveria' -and $bmManifest.Guid -eq [guid]'1a05c60a-cafb-4e52-98e8-dd52affd2d61') ("and its identity: GUID, author and tags (" + ($bmManifest.Tags -join ', ') + ")")
+# Three parts in the manifest's version, whatever the kit's has: a folder
+# named after a two-part one isn't where 5.1's Install-Module puts it.
+$bmVersionCases = [ordered]@{ '9.8' = '9.8.0'; '9.8.7' = '9.8.7' }
+$bmVersionCommands = @(foreach ($v in $bmVersionCases.Keys) {
+    $text = $bmText.Replace('# Version ' + $bmVersion + ' ', '# Version ' + $v + ' ').Replace("`$version = [version]'" + $bmVersion + "'", "`$version = [version]'" + $v + "'")
+    $command = Get-BmBuildCommand (New-BmFile ('version-' + $v + '.ps1') $text) (Join-Path $bmDir ('version-' + $v))
+    $command['Kit'] = $v
+    $command
+})
+$bmVersionsWrong = @(foreach ($r in (Invoke-PkProcessBatch -MaxConcurrent 2 -Commands $bmVersionCommands).Results) {
+    $got = 'exit ' + $r.ExitCode
+    if ($r.ExitCode -eq 0) { $got = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $r.Command['Out'] 'ParallelKit.psd1')), "ModuleVersion\s*=\s*'([^']*)'").Groups[1].Value }
+    if ($got -cne $bmVersionCases[$r.Command['Kit']]) { $r.Command['Kit'] + ' gave ' + $got }
+})
+Test-Assert ($bmVersionCommands.Count -eq 2 -and $bmVersionsWrong.Count -eq 0) ("the manifest's version has three parts: 9.8 is 9.8.0, 9.8.7 stays (not: " + ($bmVersionsWrong -join '; ') + ")")
 
 # Loaded in fresh processes, by name and by path: what a caller does with it.
 # -OnComplete and -ResultHandler are closures that call the kit's functions.

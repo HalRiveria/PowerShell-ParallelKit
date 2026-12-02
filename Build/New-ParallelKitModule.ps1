@@ -4,7 +4,10 @@
 #   .\Build\New-ParallelKitModule.ps1 -OutputDirectory C:\Modules\ParallelKit
 #
 # The folder has to be called ParallelKit, or be a version folder inside one
-# (ParallelKit\4.0), for Import-Module to find it by name.
+# (ParallelKit\4.0.0), for Import-Module to find it by name.
+#
+# The manifest's version always has three parts: the kit's 4.0 is the module's
+# 4.0.0, and 3.4.1 stays 3.4.1.
 #
 # The .psm1 is the .ps1 without the wrapper that loads it as an in-memory
 # module: the Get-Module | Remove-Module line, and the New-Module wrapper's first
@@ -128,6 +131,13 @@ try {
     if ($header.Count -ne 1 -or $inCode.Count -ne 1) { Stop-PkBuild ("expected one '# Version X.Y' line and one `$version = [version]'X.Y' line, found " + $header.Count + " and " + $inCode.Count + ".") }
     $version = $header[0].Groups[1].Value
     if ($version -cne $inCode[0].Groups[1].Value) { Stop-PkBuild ("the header says version " + $version + " and Initialize-ParallelKit " + $inCode[0].Groups[1].Value + ".") }
+    # Three parts in the manifest. The package gets three whatever the manifest
+    # says, Windows PowerShell's built-in PowerShellGet installs into a folder
+    # named after the package's version, and PowerShell doesn't find a module
+    # whose version folder isn't its manifest's version. The harness works the
+    # same version out for its module folder (Get-HarnessModuleVersion).
+    $moduleVersion = $version
+    if ($moduleVersion -notmatch '^\d+\.\d+\.\d+$') { $moduleVersion += '.0' }
 
     # Written out rather than made by New-ModuleManifest, which puts the date
     # and the user's name in the file.
@@ -157,13 +167,13 @@ __FUNCTIONS__
     }
 }
 '@
-    $manifest = $manifest.Replace("`r`n", "`n").Replace('__VERSION__', $version).Replace('__MODULEGUID__', $moduleGuid).Replace('__FUNCTIONS__', $fnLines) + "`n"
+    $manifest = $manifest.Replace("`r`n", "`n").Replace('__VERSION__', $moduleVersion).Replace('__MODULEGUID__', $moduleGuid).Replace('__FUNCTIONS__', $fnLines) + "`n"
     $null = Get-PkBuildAst -Text $manifest -What 'the manifest made from it'
 
     $null = New-Item -ItemType Directory -Force -Path $OutputDirectory
     [System.IO.File]::WriteAllBytes((Join-Path $OutputDirectory 'ParallelKit.psm1'), [System.Text.Encoding]::ASCII.GetBytes($module.Replace("`n", "`r`n")))
     [System.IO.File]::WriteAllBytes((Join-Path $OutputDirectory 'ParallelKit.psd1'), [System.Text.Encoding]::ASCII.GetBytes($manifest.Replace("`n", "`r`n")))
-    Write-Output ("Wrote ParallelKit " + $version + " (" + @($moduleFns).Count + " functions, " + $public.Count + " public) to " + $OutputDirectory)
+    Write-Output ("Wrote ParallelKit " + $moduleVersion + " (" + @($moduleFns).Count + " functions, " + $public.Count + " public) to " + $OutputDirectory)
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
