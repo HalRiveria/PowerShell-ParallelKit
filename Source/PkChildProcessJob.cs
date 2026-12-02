@@ -161,9 +161,14 @@ public sealed class PkStreamReadTask : Task<string>
     private readonly Buffer _buffer;
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
+    // Harness only: n >= 0 makes the Run after the next n throw, as one whose
+    // thread can't be created would; -1, the default, is off.
+    public static int TestFailRunAfter = -1;
+
     // maxChars: 0 for no cap.
     public static PkStreamReadTask Run(TextReader reader, int maxChars)
     {
+        if (TestFailRunAfter >= 0 && Interlocked.Decrement(ref TestFailRunAfter) < 0) { throw new OutOfMemoryException("Harness: a reader thread that can't start (TestFailRunAfter)."); }
         PkStreamReadTask task = new PkStreamReadTask(new Buffer(reader, maxChars));
         task.Start(TaskScheduler.Default);
         return task;
@@ -291,12 +296,15 @@ public static class PkChildProcessJob
         if (_treeJobs.TryGetValue(process, out j)) { _treeJobs.Remove(process); j.Dispose(); }
     }
 
-    // Harness only: whether the program has a tree job.
-    public static bool TestHasTree(Process process)
+    // Whether the program has a tree job, which KillTree needs.
+    public static bool HasTree(Process process)
     {
         TreeJob j;
         return process != null && _treeJobs.TryGetValue(process, out j);
     }
+
+    // Harness only: the same as HasTree.
+    public static bool TestHasTree(Process process) { return HasTree(process); }
 
     // Never closed: Windows closes it when this process exits, and that is
     // what kills the children.
@@ -605,11 +613,13 @@ public static class PkChildProcessJob
     public static bool ClaimFallbackWarning() { return Interlocked.Exchange(ref _fallbackWarned, 1) == 0; }
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
     // The same, once each, for a Job Object that couldn't be set up when
-    // first needed, and for a running program Windows wouldn't add to it.
-    private static int _initWarned = 0, _assignWarned = 0;
+    // first needed, for a running program Windows wouldn't add to it, and for
+    // -KillTreeOnExit on a program without a tree job.
+    private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }
-    public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); }
+    public static bool ClaimNoTreeWarning() { return Interlocked.Exchange(ref _noTreeWarned, 1) == 0; }
+    public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); Interlocked.Exchange(ref _noTreeWarned, 0); }
 
     private static StringBuilder BuildCommandLine(string fileName, string arguments)
     {

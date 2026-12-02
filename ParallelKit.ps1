@@ -169,7 +169,7 @@ public static class PkState
 
     // Bump this, and the check after the type definitions, whenever any C#
     // in this file changes: a session keeps the types it compiled first.
-    public const int TypesVersion = 14;
+    public const int TypesVersion = 15;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from
     // worker runspaces, and List<T> is not safe for concurrent writers.
@@ -403,9 +403,14 @@ public sealed class PkStreamReadTask : Task<string>
     private readonly Buffer _buffer;
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
+    // Harness only: n >= 0 makes the Run after the next n throw, as one whose
+    // thread can't be created would; -1, the default, is off.
+    public static int TestFailRunAfter = -1;
+
     // maxChars: 0 for no cap.
     public static PkStreamReadTask Run(TextReader reader, int maxChars)
     {
+        if (TestFailRunAfter >= 0 && Interlocked.Decrement(ref TestFailRunAfter) < 0) { throw new OutOfMemoryException("Harness: a reader thread that can't start (TestFailRunAfter)."); }
         PkStreamReadTask task = new PkStreamReadTask(new Buffer(reader, maxChars));
         task.Start(TaskScheduler.Default);
         return task;
@@ -533,12 +538,15 @@ public static class PkChildProcessJob
         if (_treeJobs.TryGetValue(process, out j)) { _treeJobs.Remove(process); j.Dispose(); }
     }
 
-    // Harness only: whether the program has a tree job.
-    public static bool TestHasTree(Process process)
+    // Whether the program has a tree job, which KillTree needs.
+    public static bool HasTree(Process process)
     {
         TreeJob j;
         return process != null && _treeJobs.TryGetValue(process, out j);
     }
+
+    // Harness only: the same as HasTree.
+    public static bool TestHasTree(Process process) { return HasTree(process); }
 
     // Never closed: Windows closes it when this process exits, and that is
     // what kills the children.
@@ -847,11 +855,13 @@ public static class PkChildProcessJob
     public static bool ClaimFallbackWarning() { return Interlocked.Exchange(ref _fallbackWarned, 1) == 0; }
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
     // The same, once each, for a Job Object that couldn't be set up when
-    // first needed, and for a running program Windows wouldn't add to it.
-    private static int _initWarned = 0, _assignWarned = 0;
+    // first needed, for a running program Windows wouldn't add to it, and for
+    // -KillTreeOnExit on a program without a tree job.
+    private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }
-    public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); }
+    public static bool ClaimNoTreeWarning() { return Interlocked.Exchange(ref _noTreeWarned, 1) == 0; }
+    public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); Interlocked.Exchange(ref _noTreeWarned, 0); }
 
     private static StringBuilder BuildCommandLine(string fileName, string arguments)
     {
@@ -1075,7 +1085,7 @@ public static class PkChildProcessJob
 # A session that loaded another version keeps that one's compiled types. Say
 # so, rather than fail later with a missing-method error. Keep this number in
 # sync with [PkState]::TypesVersion.
-if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 14) {
+if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 15) {
     throw "ParallelKit: this PowerShell session already loaded a different version of the kit, and its compiled parts can't be swapped out. Close this window and start a new one."
 }
 
@@ -1796,24 +1806,41 @@ function Start-PkProcessCore {
     # batch's starter copy those keys onto their jobs: a new key goes in all
     # four places.
     if ($null -ne $started) {
-        return @{
-            Proc       = $started.Process
-            StdoutTask = [PkStreamReadTask]::Run($started.Stdout, $MaxOutputChars)
-            StderrTask = [PkStreamReadTask]::Run($started.Stderr, $MaxOutputChars)
-            Stopwatch  = [System.Diagnostics.Stopwatch]::StartNew()
+        $proc = $started.Process
+        $stdout = $started.Stdout
+        $stderr = $started.Stderr
+    } else {
+        # Windows also refuses a program that has already exited (error 5), as
+        # quick ones often have by now: only one still running is a real gap.
+        # With no job at all, the setup above has warned already.
+        $assignWhy = $null
+        if (-not [PkChildProcessJob]::Assign($proc, [ref]$assignWhy) -and [PkChildProcessJob]::IsInitialized -and -not $proc.HasExited -and [PkChildProcessJob]::ClaimAssignWarning()) {
+            Write-PkMessage ("[WARNING] Windows wouldn't add a program to the kit's Job Object (process " + $proc.Id + ", " + $psi.FileName + ": " + $assignWhy + "). It isn't cleaned up if PowerShell is killed outright, and killing it reaches what it started only through taskkill. Shown once.") -Level Warn
         }
+        $stdout = $proc.StandardOutput
+        $stderr = $proc.StandardError
     }
-    # Windows also refuses a program that has already exited (error 5), as
-    # quick ones often have by now: only one still running is a real gap.
-    # With no job at all, the setup above has warned already.
-    $assignWhy = $null
-    if (-not [PkChildProcessJob]::Assign($proc, [ref]$assignWhy) -and [PkChildProcessJob]::IsInitialized -and -not $proc.HasExited -and [PkChildProcessJob]::ClaimAssignWarning()) {
-        Write-PkMessage ("[WARNING] Windows wouldn't add a program to the kit's Job Object (process " + $proc.Id + ", " + $psi.FileName + ": " + $assignWhy + "). It isn't cleaned up if PowerShell is killed outright, and killing it reaches what it started only through taskkill. Shown once.") -Level Warn
+    # The program is running now. If a reader can't start (no thread to be
+    # had), nothing would read its output and nobody would hold the program:
+    # end it and what it started, and fail the start instead.
+    $stdoutTask = $null
+    try {
+        $stdoutTask = [PkStreamReadTask]::Run($stdout, $MaxOutputChars)
+        $stderrTask = [PkStreamReadTask]::Run($stderr, $MaxOutputChars)
+    } catch {
+        $reason = [string]$_
+        if ($_.Exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $_.Exception.InnerException) { $reason = $_.Exception.InnerException.Message }
+        try { $null = Stop-PkProcessTree -Process $proc } catch { }   # best effort: the failed start below is what's reported
+        # A reader whose task started ends when the pipe closes with the
+        # program; one that didn't start is closed here.
+        if ($null -eq $stdoutTask) { try { $stdout.Dispose() } catch { } }   # closing an unread pipe: nothing to report if it fails
+        try { $stderr.Dispose() } catch { }   # the same
+        throw [System.Management.Automation.RuntimeException]::new("Start-PkProcess: could not start '" + $FilePath + "': its output couldn't be read (" + $reason + "), so it was stopped.", $_.Exception)
     }
     return @{
         Proc       = $proc
-        StdoutTask = [PkStreamReadTask]::Run($proc.StandardOutput, $MaxOutputChars)
-        StderrTask = [PkStreamReadTask]::Run($proc.StandardError, $MaxOutputChars)
+        StdoutTask = $stdoutTask
+        StderrTask = $stderrTask
         Stopwatch  = [System.Diagnostics.Stopwatch]::StartNew()
     }
 }
@@ -2017,13 +2044,20 @@ function Stop-PkTimedOutJob {
 
 function Stop-PkExitedJobTree {
     # -KillTreeOnExit: once a job's program has exited, kills what it left
-    # running, through its tree job. Does nothing while it runs, or without a
-    # tree job (a .Proc that isn't a Process, or a program Windows wouldn't
-    # give one). One try only: the dispatcher's poll runs this every pass.
+    # running, through its tree job. Does nothing while it runs, or for a .Proc
+    # that isn't a Process. A program without a tree job (Windows wouldn't
+    # give it one, or the kit has no Job Object) can't be reached: that warns,
+    # once per process. One try only: the dispatcher's poll runs this every pass.
     param([hashtable]$Job)
     $proc = $Job['Proc']
     if ($proc -isnot [System.Diagnostics.Process] -or $proc.HasExited -ne $true) { return }
     $Job['KillTree'] = $false
+    if (-not [PkChildProcessJob]::HasTree($proc)) {
+        if ([PkChildProcessJob]::ClaimNoTreeWarning()) {
+            Write-PkMessage ("[WARNING] -KillTreeOnExit can't stop what process " + $proc.Id + " left running: Windows didn't give it a Job Object of its own, so anything it started is left running. Shown once.") -Level Warn
+        }
+        return
+    }
     $null = [PkChildProcessJob]::KillTree($proc)
 }
 
@@ -2256,7 +2290,8 @@ function Invoke-PkProcessWithTimeout {
     # .PARAMETER KillTreeOnExit
     # When the program exits, kill whatever it started that's still running, so
     # nothing it left behind holds its output open. Only for a program Windows
-    # gave a Job Object of its own, the normal case.
+    # gave a Job Object of its own, the normal case; for one without, it warns
+    # once per session.
     # .PARAMETER IgnoreAbort
     # Start and keep going during an abort, for a cleanup or restore step that has
     # to run because of it.
@@ -2412,7 +2447,8 @@ function Invoke-PkProcessDispatch {
     # .PARAMETER KillTreeOnExit
     # When a job's program exits, kill whatever it started that's still running,
     # so nothing it left behind holds its output open. Only for a program Windows
-    # gave a Job Object of its own, the normal case. A job's own KillTreeOnExit
+    # gave a Job Object of its own, the normal case; for one without, it warns
+    # once per session. A job's own KillTreeOnExit
     # key overrides it either way. The default -JobPollCompleted does it; with
     # your own, Complete-PkProcess does, so it needs -JobFinalize to call that.
     # .OUTPUTS
@@ -3173,7 +3209,8 @@ function Invoke-PkProcessBatch {
     # .PARAMETER KillTreeOnExit
     # When a program exits, kill whatever it started that's still running, so
     # nothing it left behind holds its output open. Only for a program Windows
-    # gave a Job Object of its own, the normal case. A command's own
+    # gave a Job Object of its own, the normal case; for one without, it warns
+    # once per session. A command's own
     # KillTreeOnExit key overrides it either way.
     # .OUTPUTS
     # An object with Results, Aborted and ForceKilledCount. Each result has Command,
