@@ -1,13 +1,16 @@
-# Test harness for ParallelKit.ps1. Real runspaces and real child processes
+# Test harness for ParallelKit. Real runspaces and real child processes
 # (cmd.exe / ping.exe), nothing mocked.
 #
 #   powershell -NoProfile -File .\ParallelKit.Harness.ps1
 #   powershell -NoProfile -File .\ParallelKit.Harness.ps1 -Section AO,BB
+#   powershell -NoProfile -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
 #
 # Exit code 0 = all passed, 1 = any failed. -Section runs only those sections,
 # plus A (the setup), for working on one area. That isn't a full pass, and the
-# last line says so.
-param([string[]]$Section = @())
+# last line says so. -AsModule builds the module (Build/New-ParallelKitModule.ps1)
+# and tests that, imported by name, instead of dot-sourcing ParallelKit.ps1.
+# -Section MODULE is the sections where how the kit is loaded can matter.
+param([string[]]$Section = @(), [switch]$AsModule)
 
 $ErrorActionPreference = "Stop"
 # The whole suite runs under strict mode: a host project may well use it,
@@ -16,7 +19,33 @@ Set-StrictMode -Version Latest
 # The thread pool's minimum before the kit loads: the kit leaves it alone.
 $poolMinBefore = 0; $poolIoBefore = 0
 [System.Threading.ThreadPool]::GetMinThreads([ref]$poolMinBefore, [ref]$poolIoBefore)
-. (Join-Path $PSScriptRoot "ParallelKit.ps1")
+# What to load, here and in the child scripts, which dot-source $kitPath: the
+# .ps1, or a one-line script that imports the module made from it. $kitSource is
+# the file whose code runs, for the checks that read it; $kitPs1 is always the
+# .ps1, for the checks on that file itself.
+$kitPs1 = Join-Path $PSScriptRoot "ParallelKit.ps1"
+$kitPath = $kitPs1
+$kitSource = $kitPs1
+$moduleDir = $null
+if ($AsModule) {
+    $moduleVersion = [regex]::Match([System.IO.File]::ReadAllText($kitPs1), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
+    $moduleDir = Join-Path $env:TEMP ("pk-harness-module-" + $PID)
+    $moduleBuilt = Join-Path $moduleDir ('mods\ParallelKit\' + $moduleVersion)
+    $global:LASTEXITCODE = 0
+    $null = & (Join-Path $PSScriptRoot 'Build\New-ParallelKitModule.ps1') -SourcePath $kitPs1 -OutputDirectory $moduleBuilt
+    if ($LASTEXITCODE -ne 0) { Write-Host "The module couldn't be built (see above), so there's nothing to test." -ForegroundColor Red; exit 1 }
+    $kitSource = Join-Path $moduleBuilt 'ParallelKit.psm1'
+    $kitPath = Join-Path $moduleDir 'load.ps1'
+    # This version: another may be installed.
+    [System.IO.File]::WriteAllText($kitPath, 'Import-Module ParallelKit -RequiredVersion ' + $moduleVersion + "`r`n")
+    # Put back at the end, for a run in a window that stays open. Not with a
+    # module analysis cache of its own: an empty one has every child process
+    # analyze every module installed, which took GitHub's 5.1 runner most of a
+    # minute each.
+    $savedModulePath = $env:PSModulePath
+    $env:PSModulePath = (Join-Path $moduleDir 'mods') + ';' + $savedModulePath
+}
+. $kitPath
 
 $script:passCount = 0
 $script:failCount = 0
@@ -51,6 +80,8 @@ function Test-Skip {
 # -File passes AO,BB as one string.
 $script:onlySections = @($Section | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() })
 $allSections = @([regex]::Matches([System.IO.File]::ReadAllText($PSCommandPath), "(?m)^if \(Test-HarnessSection '([A-Z]+)'") | ForEach-Object { $_.Groups[1].Value })
+$moduleSections = @('B', 'F', 'I', 'K', 'P', 'S', 'V', 'Z', 'AA', 'AF', 'AG', 'AH', 'AQ', 'AW', 'AZ', 'BC', 'BG', 'BI', 'BK', 'BL', 'BM')
+$script:onlySections = @($script:onlySections | ForEach-Object { if ($_ -eq 'MODULE') { $moduleSections } else { $_ } } | Select-Object -Unique)
 $badSections = @($script:onlySections | Where-Object { $allSections -notcontains $_ })
 if ($badSections.Count -gt 0) {
     Write-Host ("No such section: " + ($badSections -join ', ') + ". -Section takes names from: " + ($allSections -join ', ') + ".") -ForegroundColor Red
@@ -100,9 +131,8 @@ function Get-HarnessDouble {
 # it; anything a second section needs goes here, so -Section can run either on
 # its own (section BH checks that).
 $cscExe = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$kitPath = Join-Path $PSScriptRoot "ParallelKit.ps1"
 # The same list is the Export-ModuleMember list at the end of ParallelKit.ps1;
-# keep the two in step.
+# keep the two in step. The module's manifest is made from that one.
 $publicFunctions = @('Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-ParallelKit', 'Register-PkCancellationSource',
     'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',
     'Get-PkAbortTriggerLabel', 'Invoke-PkRun', 'ConvertTo-PkArgumentString', 'Start-PkProcess', 'Stop-PkProcessTree',
@@ -1065,9 +1095,9 @@ Test-Assert ($probeThreads -eq $probeWas) ("and leaves the thread pool's minimum
 
 # A script run the way a prompt runs it (& script, or .\script.ps1) holds
 # the kit's functions in its own scope, where a .GetNewClosure() block can't
-# see them. The kit's public functions are imported globally, so a caller's
-# closure that calls one works; the batch's own closures don't rely on that
-# (section Z).
+# see them. Dot-sourced or imported here, the kit's public functions are
+# global, so a caller's closure that calls one works; the batch's own closures
+# don't rely on that (section Z).
 # Needs a fresh process, started with -Command rather than -File.
 $promptScript = Join-Path $env:TEMP ("pk-prompt-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($promptScript, @"
@@ -1087,7 +1117,7 @@ Test-Assert ($prompt.Stdout -match 'closure=ok') "and so does a .GetNewClosure()
 # one before) are left alone, and loading raises no errors.
 $embedScript = Join-Path $env:TEMP ("pk-embed-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($embedScript, "Set-StrictMode -Version Latest`r`n`$ErrorActionPreference = 'Stop'`r`nfunction Get-HarnessBefore { 1 }`r`n`$fnAst = 'mine'`r`n" +
-    [System.IO.File]::ReadAllText($kitPath) +
+    [System.IO.File]::ReadAllText($kitPs1) +
     "`r`nfunction Get-HarnessAfter { 2 }`r`nWrite-Output ('kitGlobal=' + [bool](Get-ChildItem Function: | Where-Object { `$_.Name -eq 'Start-PkProcess' }))`r`nWrite-Output ('caller var=' + `$fnAst)`r`n")
 $embed = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments (ConvertTo-PkArgumentString @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ("& '" + $embedScript + "'; 'before global=' + [bool](Get-Command Get-HarnessBefore -ErrorAction SilentlyContinue); 'after global=' + [bool](Get-Command Get-HarnessAfter -ErrorAction SilentlyContinue); 'kit global=' + [bool](Get-Command Start-PkProcess -ErrorAction SilentlyContinue)"))) -TimeoutMs 60000
 [System.IO.File]::Delete($embedScript)
@@ -2364,7 +2394,7 @@ function Invoke-ModWork {
 Export-ModuleMember -Function Invoke-ModWork
 '@)
 $modScript = Join-Path $modDir 'use.ps1'
-[System.IO.File]::WriteAllText($modScript, ". '" + $kitPath + "'`r`nImport-Module '" + $modPath + "'`r`nInvoke-ModWork`r`n. '" + $kitPath + "'`r`n'kit modules=' + @(Get-Module -Name ParallelKit).Count`r`n")
+[System.IO.File]::WriteAllText($modScript, ". '" + $kitPs1 + "'`r`nImport-Module '" + $modPath + "'`r`nInvoke-ModWork`r`n. '" + $kitPs1 + "'`r`n'kit modules=' + @(Get-Module -Name ParallelKit).Count`r`n")
 $modRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments (ConvertTo-PkArgumentString @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ("& '" + $modScript + "'"))) -TimeoutMs 60000
 Remove-Item -LiteralPath $modDir -Recurse -Force -ErrorAction SilentlyContinue
 $modOut = ([string]$modRun.Stdout + [string]$modRun.Stderr).Trim() -replace '\s+', ' '
@@ -2375,13 +2405,18 @@ Test-Assert ($modOut -match 'kit modules=1') "loading the kit a second time leav
 # batch must not count on its public functions being global: here the kit is
 # loaded inside another module, for that module only. One command runs and one
 # can't start, so both of the kit's own closures that call a public function do.
-$scopeText = [System.IO.File]::ReadAllText($kitPath)
-$scopeClose = '} | Import-Module -Global'
-Test-Assert ([regex]::Matches($scopeText, [regex]::Escape($scopeClose)).Count -eq 1) "the kit's last line is still the import this test rewrites"
+if ($AsModule) {
+    $scopeText = "Import-Module '" + (Join-Path $moduleBuilt 'ParallelKit.psd1') + "'"
+} else {
+    $scopeText = [System.IO.File]::ReadAllText($kitPs1)
+    $scopeClose = '} | Import-Module -Global'
+    Test-Assert ([regex]::Matches($scopeText, [regex]::Escape($scopeClose)).Count -eq 1) "the kit's last line is still the import this test rewrites"
+    $scopeText = $scopeText.Replace($scopeClose, '} | Import-Module')
+}
 $scopeDir = Join-Path $env:TEMP ("pk-harness-scope-" + $PID)
 $null = New-Item -ItemType Directory -Force -Path $scopeDir
 $scopeModule = Join-Path $scopeDir 'PkHarnessScope.psm1'
-[System.IO.File]::WriteAllText($scopeModule, $scopeText.Replace($scopeClose, '} | Import-Module') + @'
+[System.IO.File]::WriteAllText($scopeModule, $scopeText + @'
 
 function Invoke-ScopeBatch {
     $codes = [System.Collections.Generic.List[object]]::new()
@@ -3805,9 +3840,9 @@ if (Test-HarnessSection 'AN' "static checks on the kit's own code") {
 # Rules that are easy to break in one place without any other test noticing:
 # the dispatcher's copied blocks drifting apart, a user callback called
 # without the continue/break guard, an empty catch with no reason. Each check
-# reads ParallelKit.ps1, then an edited copy that breaks the rule once, so a
+# reads the kit's source, then an edited copy that breaks the rule once, so a
 # check that has stopped seeing anything fails too.
-$anSource = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "ParallelKit.ps1"))
+$anSource = [System.IO.File]::ReadAllText($kitSource)
 
 function Get-HarnessCodeText {
     # Code as one line of tokens: comments, line breaks and spacing don't count.
@@ -4125,7 +4160,7 @@ Start-Sleep -Seconds 60
 '@)
 try {
     foreach ($killFallback in 0, 1) {
-        $killArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $killScript + '" -Kit "' + (Join-Path $PSScriptRoot 'ParallelKit.ps1') + '" -Fallback ' + $killFallback
+        $killArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $killScript + '" -Kit "' + $kitPath + '" -Fallback ' + $killFallback
         $psi = [System.Diagnostics.ProcessStartInfo]::new($selfExe, $killArgs)
         $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
         $killHost = [System.Diagnostics.Process]::Start($psi)
@@ -4591,7 +4626,7 @@ foreach ($l in $rdLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction Sile
 Test-Assert ($rdError -like '*could not start*' -and $rdLeft.Count -eq 0) ("a program whose output readers fail to build is ended and the start reported as failed (" + $rdLeft.Count + " left running, error: " + $rdError + ")")
 
 # Initialize-ParallelKit reports the kit's version and how it starts programs.
-$ipHeader = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ParallelKit.ps1')), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
+$ipHeader = [regex]::Match([System.IO.File]::ReadAllText($kitSource), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
 $ipError = $null; $ip = $null; $ipAdded = $null
 try {
     $ip = Initialize-ParallelKit
@@ -4785,7 +4820,7 @@ try {
 }
 '@)
 try {
-    $azRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $azScript + '" -Kit "' + (Join-Path $PSScriptRoot 'ParallelKit.ps1') + '"') -TimeoutMs 120000
+    $azRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $azScript + '" -Kit "' + $kitPath + '"') -TimeoutMs 120000
     $azLines = @(([string]$azRun.Stdout) -split "`r?`n")
     $azResult = @($azLines | Where-Object { $_ -like 'RESULT|*' })
     $azDrain = @($azLines | Where-Object { $_ -like 'DRAINED|*' })
@@ -5401,7 +5436,7 @@ function Get-HarnessSectionLeaks([string]$Source) {
         foreach ($m in [regex]::Matches($statement.Extent.Text, '\bclass (Pk\w+)')) { $null = $defines[$id].Add('[' + $m.Groups[1].Value + ']') }
     }
     # The kit's own types, which a test's stand-in script may define too.
-    foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($kitPath), '\bclass (Pk\w+)')) { $null = $defines['A'].Add('[' + $m.Groups[1].Value + ']') }
+    foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($kitSource), '\bclass (Pk\w+)')) { $null = $defines['A'].Add('[' + $m.Groups[1].Value + ']') }
     $elsewhere = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($id in $defines.Keys) { $elsewhere.UnionWith($defines[$id]) }
     foreach ($id in $uses.Keys) {
@@ -5818,12 +5853,165 @@ Reset-Harness
 Write-Host ""
 }
 
+# ==============================================================================
+if (Test-HarnessSection 'BM' "the module made from the kit") {
+# Build/New-ParallelKitModule.ps1 and what it makes, whichever way the harness
+# itself loaded the kit. -AsModule runs the other sections on that module.
+$bmGenerator = Join-Path $PSScriptRoot 'Build\New-ParallelKitModule.ps1'
+$bmDir = Join-Path $env:TEMP ("pk-harness-bm-" + $PID)
+$null = New-Item -ItemType Directory -Force -Path $bmDir
+$bmText = [System.IO.File]::ReadAllText($kitPs1)
+$bmVersion = [regex]::Match($bmText, '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
+
+function Get-BmBuildCommand([string]$Source, [string]$Out) {
+    return @{ FilePath = $selfExe; Arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bmGenerator, '-SourcePath', $Source, '-OutputDirectory', $Out); Out = $Out }
+}
+function New-BmFile([string]$Name, [string]$Text) {
+    $path = Join-Path $bmDir $Name
+    [System.IO.File]::WriteAllText($path, $Text, [System.Text.UTF8Encoding]::new($false))
+    return $path
+}
+$oldModulePath = $env:PSModulePath
+try {
+
+# The same bytes every time, with LF or CRLF, and only the wrapper gone.
+$bmMods = Join-Path $bmDir 'mods'
+$bmBuilt = Join-Path $bmMods ('ParallelKit\' + $bmVersion)
+$bmLf = New-BmFile 'lf.ps1' $bmText.Replace("`r`n", "`n")
+$bmCrlf = New-BmFile 'crlf.ps1' $bmText.Replace("`r`n", "`n").Replace("`n", "`r`n")
+$bmBuilds = Invoke-PkProcessBatch -MaxConcurrent 4 -Commands @((Get-BmBuildCommand $kitPs1 $bmBuilt), (Get-BmBuildCommand $kitPs1 (Join-Path $bmDir 'again')), (Get-BmBuildCommand $bmLf (Join-Path $bmDir 'lf')), (Get-BmBuildCommand $bmCrlf (Join-Path $bmDir 'crlf')))
+$bmErrors = @($bmBuilds.Results | ForEach-Object { [string]$_.Stderr } | Where-Object { $_ }) -join '; '
+$bmHashes = @($bmBuilds.Results | ForEach-Object { if ($_.ExitCode -eq 0) { (Get-FileHash -LiteralPath (Join-Path $_.Command['Out'] 'ParallelKit.psm1')).Hash + (Get-FileHash -LiteralPath (Join-Path $_.Command['Out'] 'ParallelKit.psd1')).Hash } else { 'exit ' + $_.ExitCode } })
+Test-Assert ($bmHashes.Count -eq 4 -and @($bmHashes | Select-Object -Unique).Count -eq 1 -and $bmHashes[0] -notlike 'exit*') ("the module is the same every time it's built, from LF or CRLF (" + $bmErrors + ")")
+$bmLeft = [System.IO.File]::ReadAllText((Join-Path $bmBuilt 'ParallelKit.psm1')).Replace("`r`n", "`n").TrimEnd("`n")
+$bmWant = $bmText.Replace("`r`n", "`n").Replace("Get-Module -Name ParallelKit | Remove-Module`nNew-Module -Name ParallelKit -ErrorAction Stop -ScriptBlock {`n", '').Replace("`n} | Import-Module -Global", '').TrimEnd("`n")
+Test-Assert ($bmLeft -ceq $bmWant) "it's the .ps1 without the in-memory wrapper, and nothing else changed"
+
+# A .ps1 that doesn't look as expected is refused, with the output left alone.
+$bmN = "`n"
+if ($bmText.Contains("`r`n")) { $bmN = "`r`n" }
+$bmRemove = 'Get-Module -Name ParallelKit | Remove-Module'
+$bmOpen = 'New-Module -Name ParallelKit -ErrorAction Stop -ScriptBlock {'
+$bmClose = '} | Import-Module -Global'
+$bmCases = [ordered]@{
+    'the Remove-Module line gone'     = $bmText.Replace($bmRemove + $bmN, '')
+    'the New-Module line reworded'    = $bmText.Replace($bmOpen, 'New-Module -Name ParallelKit -ScriptBlock {')
+    'the closing line reworded'       = $bmText.Replace($bmClose, '} | Import-Module')
+    'code after the wrapper'          = $bmText + $bmN + 'Write-Output 1' + $bmN
+    'code before the wrapper'         = $bmText.Replace($bmRemove, '$x = 1' + $bmN + $bmRemove)
+    'a line inside the wrapper lines' = $bmText.Replace($bmRemove, $bmRemove + $bmN + '$x = 1')
+    'the language mode check gone'    = [regex]::Replace($bmText, '(?s)if \(\$ExecutionContext\.SessionState\.LanguageMode.*?\n\}\r?\n', '')
+    'a syntax error'                  = $bmText.Replace('function Set-PkMessageHandler {', 'function Set-PkMessageHandler { (')
+    'an empty file'                   = ''
+    'a character that isn''t ASCII'   = $bmText.Replace('# ParallelKit - parallel', ('# ParallelKit ' + [char]0x2014 + ' parallel'))
+    'versions that differ'            = $bmText.Replace("`$version = [version]'" + $bmVersion + "'", "`$version = [version]'99.9'")
+    'no version line'                 = $bmText.Replace('# Version ' + $bmVersion, '# V ' + $bmVersion)
+    'an export that isn''t there'     = $bmText.Replace("'Set-PkMessageHandler', 'Write-PkMessage',", "'Set-PkMessageHandler', 'Write-PkMessageX',")
+    'an export listed twice'          = $bmText.Replace("'Set-PkMessageHandler', 'Write-PkMessage',", "'Set-PkMessageHandler', 'Set-PkMessageHandler',")
+    'an export that isn''t a name'    = $bmText.Replace("'Set-PkMessageHandler', 'Write-PkMessage',", "`$x, 'Write-PkMessage',")
+    'no Export-ModuleMember'          = [regex]::Replace($bmText, '(?s)Export-ModuleMember -Function @\(.*?\)\r?\n', '')
+    'an Import-Module left inside'    = $bmText.Replace('function Set-PkMessageHandler {', 'function Get-PkX { Import-Module Foo }' + $bmN + 'function Set-PkMessageHandler {')
+    'a function defined twice'        = $bmText.Replace('function Set-PkMessageHandler {', 'function Write-PkMessage { }' + $bmN + 'function Set-PkMessageHandler {')
+}
+$bmUnchanged = @($bmCases.Keys | Where-Object { $bmCases[$_] -ceq $bmText })
+Test-Assert ($bmUnchanged.Count -eq 0) ("every edit below changes the kit's text (not: " + ($bmUnchanged -join ', ') + ")")
+$bmCommands = @(foreach ($name in $bmCases.Keys) {
+    $out = Join-Path $bmDir ('case-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $out
+    [System.IO.File]::WriteAllText((Join-Path $out 'ParallelKit.psm1'), 'earlier')
+    $command = Get-BmBuildCommand (New-BmFile ([System.IO.Path]::GetFileName($out) + '.ps1') $bmCases[$name]) $out
+    $command['Case'] = $name
+    $command
+})
+$bmMissed = [System.Collections.Generic.List[string]]::new()
+foreach ($r in (Invoke-PkProcessBatch -MaxConcurrent 4 -Commands $bmCommands).Results) {
+    $kept = [System.IO.File]::ReadAllText((Join-Path $r.Command['Out'] 'ParallelKit.psm1')) -eq 'earlier' -and -not (Test-Path -LiteralPath (Join-Path $r.Command['Out'] 'ParallelKit.psd1'))
+    if ($r.ExitCode -ne 1 -or -not $kept -or [string]$r.Stderr -notlike '*nothing was written*') { $bmMissed.Add($r.Command['Case'] + ' (exit ' + $r.ExitCode + ', output kept ' + $kept + ': ' + ([string]$r.Stderr).Trim() + ')') }
+}
+Test-Assert ($bmMissed.Count -eq 0) ("a .ps1 that doesn't look as expected is refused with a message, writing nothing (" + $bmCases.Count + " cases; not: " + ($bmMissed -join '; ') + ")")
+
+# The manifest.
+$bmManifest = Test-ModuleManifest -Path (Join-Path $bmBuilt 'ParallelKit.psd1')
+$bmExported = @($bmManifest.ExportedFunctions.Keys)
+$bmDiffer = @($publicFunctions | Where-Object { $bmExported -notcontains $_ }) + @($bmExported | Where-Object { $publicFunctions -notcontains $_ })
+Test-Assert ($bmManifest.Version -eq [version]$bmVersion -and $bmDiffer.Count -eq 0 -and $bmManifest.PowerShellVersion -eq [version]'5.1') ("its manifest is valid, with the kit's version and public functions (" + $bmManifest.Version + "; differ: " + ($bmDiffer -join ', ') + ")")
+Test-Assert (@('PSEdition_Desktop', 'PSEdition_Core', 'Windows' | Where-Object { $bmManifest.Tags -notcontains $_ }).Count -eq 0 -and $bmManifest.Author -eq 'HalRiveria' -and $bmManifest.Guid -eq [guid]'1a05c60a-cafb-4e52-98e8-dd52affd2d61') ("and its identity: GUID, author and tags (" + ($bmManifest.Tags -join ', ') + ")")
+
+# Loaded in fresh processes, by name and by path: what a caller does with it.
+# -OnComplete and -ResultHandler are closures that call the kit's functions.
+$env:PSModulePath = $bmMods + ';' + $oldModulePath
+$bmUse = @'
+try {
+    $tag = 'ok'
+    $b = Invoke-PkProcessBatch -Commands @(@{ FilePath = $env:ComSpec; Arguments = '/c exit 7' }) -OnComplete { param($c, $r) Write-PkMessage ('closure ' + $tag) }.GetNewClosure()
+    $got = [System.Collections.Generic.List[object]]::new()
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ N = 3 }) -WorkerScript { param($N) (Invoke-PkProcessWithTimeout -FilePath $env:ComSpec -Arguments ('/c exit ' + $N) -TimeoutMs 20000).ExitCode } -ResultHandler { param($r) $null = Test-PkCancelRequested; $got.Add($r) }.GetNewClosure()
+    'batch=' + $b.Results[0].ExitCode + ' worker=' + ($got -join ',') + ' version=' + (Initialize-ParallelKit).Version
+} catch { 'threw ' + $_ }
+'@
+$bmByPath = "Import-Module '" + (Join-Path $bmBuilt 'ParallelKit.psd1') + "'"
+$bmConsumer = Join-Path $bmDir 'PkBmConsumer'
+$null = New-Item -ItemType Directory -Force -Path $bmConsumer
+[System.IO.File]::WriteAllText((Join-Path $bmConsumer 'PkBmConsumer.psm1'), "function Invoke-BmConsumer {`r`n" + $bmUse + "`r`n}`r`n")
+[System.IO.File]::WriteAllText((Join-Path $bmConsumer 'PkBmConsumer.psd1'), "@{ RootModule = 'PkBmConsumer.psm1'; ModuleVersion = '1.0'; GUID = '" + [guid]::NewGuid() + "'; FunctionsToExport = @('Invoke-BmConsumer'); RequiredModules = @('ParallelKit') }")
+$bmScripts = [ordered]@{
+    'imported by name'             = 'Import-Module ParallelKit' + "`r`n" + $bmUse
+    'imported by path'             = $bmByPath + "`r`n" + $bmUse
+    'not imported (auto-loaded)'   = $bmUse
+    'required by another module'   = "Import-Module '" + (Join-Path $bmConsumer 'PkBmConsumer.psd1') + "'`r`nInvoke-BmConsumer"
+    'imported, then -Force'        = "Import-Module ParallelKit`r`nImport-Module ParallelKit -Force`r`n" + $bmUse
+    'imported, removed, imported'  = "Import-Module ParallelKit`r`nRemove-Module ParallelKit`r`nImport-Module ParallelKit`r`n" + $bmUse
+    'imported, then dot-sourced'   = "Import-Module ParallelKit`r`n. '" + $kitPs1 + "'`r`n" + $bmUse
+    'dot-sourced, then imported'   = ". '" + $kitPs1 + "'`r`nImport-Module ParallelKit`r`n" + $bmUse
+}
+$bmCommands = @(foreach ($name in $bmScripts.Keys) {
+    $script = New-BmFile ('use-' + [guid]::NewGuid().ToString('N') + '.ps1') $bmScripts[$name]
+    @{ FilePath = $selfExe; Arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script); Case = $name + ', -File' }
+    @{ FilePath = $selfExe; Arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ("& '" + $script + "'")); Case = $name + ', &' }
+})
+$bmMissed.Clear()
+foreach ($r in (Invoke-PkProcessBatch -MaxConcurrent 4 -TimeoutSeconds 120 -Commands $bmCommands).Results) {
+    $said = ([string]$r.Stdout + [string]$r.Stderr).Trim() -replace '\s+', ' '
+    if ($said -notlike ('*closure ok*batch=7 worker=3 version=' + $bmVersion + '*')) { $bmMissed.Add($r.Command['Case'] + ': ' + $said) }
+}
+Test-Assert ($bmMissed.Count -eq 0) ("the module works however it's loaded, closures and workers included (" + $bmCommands.Count + " ways; not: " + ($bmMissed -join '; ') + ")")
+
+# Only the public functions come out, with their help.
+$bmShow = New-BmFile 'show.ps1' @'
+Import-Module ParallelKit
+$m = Get-Module ParallelKit
+'functions=' + $m.ExportedFunctions.Count + ' others=' + ($m.ExportedVariables.Count + $m.ExportedAliases.Count + $m.ExportedCmdlets.Count) + ' private=' + [bool](Get-Command Start-PkProcessCore -ErrorAction SilentlyContinue) + ' help=' + (Get-Help Invoke-PkRun).Synopsis
+'@
+$bmShown = ([string](Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bmShow) -TimeoutMs 60000).Stdout).Trim() -replace '\s+', ' '
+Test-Assert ($bmShown -like ('functions=' + $publicFunctions.Count + ' others=0 private=False help=Runs a block with graceful*')) ("and only its public functions come out (" + $bmShown + ")")
+
+# A copy with other compiled types is refused, and the one loaded stays. Only
+# try/catch or $ErrorActionPreference stops the script there.
+$bmOther = Join-Path $bmDir 'other'
+$bmOtherText = [regex]::Replace([regex]::Replace($bmText, 'TypesVersion = \d+;', 'TypesVersion = 999;'), 'catch \{ 0 \} \}\) -ne \d+\)', 'catch { 0 } }) -ne 999)')
+$bmOtherBuild = Invoke-PkProcessBatch -Commands @(Get-BmBuildCommand (New-BmFile 'other.ps1' $bmOtherText) $bmOther)
+$bmStale = New-BmFile 'stale.ps1' ($bmByPath + "`r`ntry { Import-Module '" + (Join-Path $bmOther 'ParallelKit.psd1') + "'; 'loaded' } catch { 'refused ' + `$_ }`r`n" + $bmUse)
+$bmStaleOut = ([string](Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bmStale) -TimeoutMs 60000).Stdout).Trim() -replace '\s+', ' '
+Test-Assert ($bmOtherBuild.Results[0].ExitCode -eq 0 -and $bmStaleOut -like '*refused*a different version of the kit*batch=7 worker=3*') ("importing a copy with other compiled types is refused, and the one already loaded still works (" + $bmStaleOut + ")")
+
+} finally {
+    $env:PSModulePath = $oldModulePath
+    Remove-Item -LiteralPath $bmDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host ""
+}
+
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
+if ($null -ne $moduleDir) {
+    $env:PSModulePath = $savedModulePath
+    Remove-Item -LiteralPath $moduleDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "==============================================="
 $skipText = ""
 if ($script:skipCount -gt 0) { $skipText = ", " + $script:skipCount + " skipped" }
+if ($AsModule) { $skipText += ", as the module" }
 if ($script:failCount -eq 0 -and $script:onlySections.Count -gt 0) {
     # Not "ALL PASSED": a filtered run mustn't read as a full one.
     Write-Host ("SECTIONS PASSED, NOT A FULL RUN  (" + ((@('A') + $script:onlySections | Select-Object -Unique) -join ', ') + ": " + $script:passCount + " assertions" + $skipText + ")") -ForegroundColor Yellow

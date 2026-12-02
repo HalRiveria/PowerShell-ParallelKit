@@ -30,6 +30,13 @@ jobs:
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1
           exit $LASTEXITCODE
 
+      # The same in harness-pwsh below: keep the two in step.
+      - name: Run the loading sections on the module
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
+          exit $LASTEXITCODE
+
   # PowerShell 7 on Windows is supported alongside 5.1, so this is a required
   # check too.
   harness-pwsh:
@@ -43,4 +50,10 @@ jobs:
         shell: pwsh
         run: |
           & pwsh -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1
+          exit $LASTEXITCODE
+
+      - name: Run the loading sections on the module under pwsh
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
           exit $LASTEXITCODE

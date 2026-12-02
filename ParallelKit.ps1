@@ -3,11 +3,13 @@
 # PowerShell 7.
 #
 # Version 3.5 - https://github.com/HalRiveria/PowerShell-ParallelKit
-# (Initialize-ParallelKit reports the version too: change both together.)
+# (Initialize-ParallelKit reports the version too: change both together. The
+# module's manifest takes it from here.)
 # Copyright (c) 2026 HalRiveria. MIT License: keep this notice with any copy;
 # the full text is in LICENSE in the repository.
 #
-# Use:   . "<path>\ParallelKit.ps1"     (dot-source it; it loads itself as an in-memory module)
+# Use:   . "<path>\ParallelKit.ps1"     (the .ps1: dot-source it; it loads as an in-memory module)
+#   or:  Import-Module ParallelKit       (the module made from it)
 # Read README.md first: its two worker-code rules are what keep this from
 # hanging or crashing.
 #
@@ -23,15 +25,17 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
         "Ask whoever manages the machine to allow this script, or run it where that policy doesn't apply.")
 }
 
-# Loads as an in-memory module, so a callback you pass in sees your
-# variables, never the kit's, and the private helpers stay out of your
-# session. A copy loaded earlier is removed first. -ErrorAction Stop makes a
-# throw in here (the stale-types check) stop the script that loads the kit.
+# The kit runs as a module, so a callback you pass in sees your variables,
+# never the kit's, and the private helpers stay out of your session. The .ps1
+# makes itself one in memory: it removes a copy loaded earlier, and its
+# New-Module's -ErrorAction Stop makes a throw in here (the stale-types check)
+# stop the script that loads the kit. Build/New-ParallelKitModule.ps1 leaves
+# that wrapper out of the module it makes.
 Get-Module -Name ParallelKit | Remove-Module
 New-Module -Name ParallelKit -ErrorAction Stop -ScriptBlock {
 
 # ==============================================================================
-#  Native types (guarded so the file can be dot-sourced more than once)
+#  Native types (guarded so the kit can be loaded more than once)
 # ==============================================================================
 
 if (-not ([System.Management.Automation.PSTypeName]'PkConsoleCtrl').Type) {
@@ -3953,8 +3957,9 @@ function Get-PkCommandKind {
     param([System.Management.Automation.FunctionInfo]$Fn)
     if ($null -eq $Fn) { return 'Other' }
     if ([string]::IsNullOrEmpty($Fn.ModuleName)) { return 'Function' }
-    # The kit's own: a worker gets only the worker-safe ones, so the rest are
-    # treated like your own functions.
+    # The kit's own: a worker is given only the worker-safe ones, so the rest
+    # are treated like your own functions. (With the kit's module installed a
+    # worker could auto-load them, but they aren't made for workers.)
     if ($Fn.ModuleName -eq 'ParallelKit') { return 'Function' }
     # A module function (Get-FileHash, say) autoloads in a worker like a
     # cmdlet does - but only if the module can be found by name. One imported
@@ -4346,9 +4351,10 @@ function Test-PkWorkerSafetyCore {
 #  Public functions (the ones README.md documents)
 # ==============================================================================
 
-# Imported globally: a .GetNewClosure() block only sees global functions,
-# so this lets a callback of yours call them. The same list is
-# $publicFunctions in ParallelKit.Harness.ps1; keep the two in step.
+# Dot-sourcing imports these globally: a .GetNewClosure() block only sees global
+# functions, so a callback of yours can call them. The same list is
+# $publicFunctions in ParallelKit.Harness.ps1; keep the two in step. The module's
+# manifest is made from this one.
 Export-ModuleMember -Function @(
     'Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-ParallelKit', 'Register-PkCancellationSource',
     'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',

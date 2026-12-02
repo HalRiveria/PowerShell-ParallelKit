@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/HalRiveria/PowerShell-ParallelKit/actions/workflows/tests.yml/badge.svg)](https://github.com/HalRiveria/PowerShell-ParallelKit/actions/workflows/tests.yml)
 
-Run thousands of command-line programs, or blocks of PowerShell code, in parallel from Windows PowerShell 5.1 or PowerShell 7. One file, nothing to install.
+Run thousands of command-line programs, or blocks of PowerShell code, in parallel from Windows PowerShell 5.1 or PowerShell 7. One file, nothing to install; or [a module](#as-a-module), if you'd rather import it.
 
 Starting programs in parallel from PowerShell is easy. Stopping them is the hard part: Ctrl+C cuts work off mid-file, programs keep running after the script that started them dies, and reading a program's output the simple way can deadlock. ParallelKit handles those parts:
 
@@ -16,7 +16,7 @@ The kit is built to be reliable first and fast second. The aim is that a long ru
 
 Developed with assistance from Claude Code. The implementation, test harness, and development history are available for inspection. I encourage independent review and testing.
 
-**Contents:** [Process-tree cleanup limitations](#process-tree-cleanup-limitations) · [Quick start](#quick-start) · [Who it's for](#who-its-for) · [Which function](#which-function) · [Setup](#setup) · [How it fits together](#how-it-fits-together) · [Run a list of programs](#run-a-list-of-programs) · [Process results](#process-results) · [Run PowerShell code in parallel](#run-powershell-code-in-parallel) · [The two rules for worker code](#the-two-rules-for-worker-code) · [Process dispatch with groups](#process-dispatch-with-groups) · [Single processes](#single-processes) · [Messages](#messages) · [Abort](#abort) · [Choosing limits](#choosing-limits) · [Limits](#limits) · [Testing](#testing) · [FAQ](#faq) · [Not planned](#not-planned)
+**Contents:** [Process-tree cleanup limitations](#process-tree-cleanup-limitations) · [Quick start](#quick-start) · [Who it's for](#who-its-for) · [Which function](#which-function) · [Setup](#setup) · [As a module](#as-a-module) · [How it fits together](#how-it-fits-together) · [Run a list of programs](#run-a-list-of-programs) · [Process results](#process-results) · [Run PowerShell code in parallel](#run-powershell-code-in-parallel) · [The two rules for worker code](#the-two-rules-for-worker-code) · [Process dispatch with groups](#process-dispatch-with-groups) · [Single processes](#single-processes) · [Messages](#messages) · [Abort](#abort) · [Choosing limits](#choosing-limits) · [Limits](#limits) · [Testing](#testing) · [FAQ](#faq) · [Not planned](#not-planned)
 
 ## Process-tree cleanup limitations
 
@@ -156,9 +156,56 @@ It works whether or not your script uses `Set-StrictMode`.
 
 The version is in the comment block at the top of the file, so a copy kept in your project still says which one it is. That block also carries the license notice; keep it with the file.
 
-Dot-source it. It loads itself as an in-memory module named `ParallelKit`: nothing is installed and nothing goes on `$env:PSModulePath`, but `Get-Module` lists it while it's loaded. Dot-sourcing it again replaces the copy already loaded.
+Dot-sourced, it loads as an in-memory module named `ParallelKit`: nothing is installed and nothing goes on `$env:PSModulePath`, but `Get-Module` lists it while it's loaded. Dot-sourcing it again replaces the copy already loaded. [As a module](#as-a-module) covers the other way to load it.
 
 Its public functions are imported globally, so they stay available for the rest of that PowerShell session, and a `.GetNewClosure()` block can call them however your script was started. Its internal helpers stay inside the module.
+
+</details>
+
+## As a module
+
+The kit also comes as a module, built from `ParallelKit.ps1`: the same code, with `Import-Module` in place of dot-sourcing. To build it from a copy of this repository and import it:
+
+```powershell
+.\Build\New-ParallelKitModule.ps1 -OutputDirectory C:\Modules\ParallelKit
+Import-Module C:\Modules\ParallelKit
+```
+
+With that `ParallelKit` folder somewhere on `$env:PSModulePath`, `Import-Module ParallelKit` finds it by name, and so does a call to any of its functions without importing it first. The rest of this README applies either way.
+
+<details>
+<summary>If the import is refused</summary>
+
+A session keeps the compiled parts of the first version it loads, so importing another version whose compiled parts differ fails with "already loaded a different version of the kit". Unlike dot-sourcing, that doesn't stop your script by itself: it carries on with the version already loaded, or with none. `Import-Module -ErrorAction Stop` doesn't change that. Set `$ErrorActionPreference = 'Stop'` first, or import inside `try`/`catch`:
+
+```powershell
+try { Import-Module ParallelKit } catch { throw }
+```
+
+On Windows PowerShell 5.1, a call that loads the module for you says only that it "could not be loaded", without the reason. Import it yourself to see why.
+
+</details>
+
+<details>
+<summary>Using it from your own module</summary>
+
+List it in your module's manifest (`RequiredModules = @('ParallelKit')`), or import it with `-Global`. Imported any other way, only your module sees the kit's functions, and a `.GetNewClosure()` block sees only global ones: a callback of yours that calls one then fails with "is not recognized". Importing by name often hides this, because PowerShell loads the module again for the callback, the newest version installed.
+
+`Import-Module -Prefix`, and `-Function` with only some of its functions, have the same limit. Import all of it under its own names.
+
+</details>
+
+<details>
+<summary>In workers</summary>
+
+A worker gets the functions meant for it whether or not the module is installed. The rest (`Invoke-PkRun`, `Set-PkMessageHandler` and the like) are for the main thread, and the worker-safety check refuses a worker that calls one. A call it can't see (through a variable, or with `-CheckWorkerSafety:$false`) fails if the module isn't installed. If it is, PowerShell loads it in the worker: the newest version installed, whatever your script loaded, even by dot-sourcing. If that version's compiled parts differ, loading it is refused.
+
+</details>
+
+<details>
+<summary>More than one copy in a session</summary>
+
+Use one way of loading it, and one version, per session. Dot-sourcing replaces a module already imported, but importing after dot-sourcing, or importing a second version, leaves both loaded, and the last one loaded is the one your calls reach. `Remove-Module ParallelKit` removes both.
 
 </details>
 
@@ -377,7 +424,7 @@ Each worker runs in its own runspace: a separate PowerShell session inside the s
 - Each job hashtable's keys become the worker's parameters. The worker's `param()` block must declare every key, and every job must supply each parameter it makes `[Parameter(Mandatory)]` (`CancelToken` aside, which is filled in). Either mistake is an error; with a fixed `-JobParams` list it's caught before any worker starts, and a `-NextJobProvider` job is checked as it arrives. A worker with parameter sets isn't checked for mandatory ones, since what it needs depends on the set.
 - If the worker declares a `$CancelToken` parameter, it gets the run's cancellation token.
 - `-JobParams` takes a list or array of job hashtables. A single hashtable works too, so a list that happens to hold one job is fine.
-- A worker runspace starts empty. Name every one of your functions it calls in `-SharedFunctionNames`. The kit's own worker functions are always there, and cmdlets and functions from installed modules load on their own. A module you imported by path isn't installed, so list its functions too (or put it on `$env:PSModulePath`). The kit looks each module up once per session, so one it didn't find and you then install is only seen in a new window.
+- A worker runspace starts empty. Name every one of your functions it calls in `-SharedFunctionNames`. The kit's own worker functions are always there (its [others](#as-a-module) aren't for workers), and cmdlets and functions from installed modules load on their own. A module you imported by path isn't installed, so list its functions too (or put it on `$env:PSModulePath`). The kit looks each module up once per session, so one it didn't find and you then install is only seen in a new window.
 - Your script's variables aren't in the worker either: pass what it needs as job values. `.GetNewClosure()` on the worker doesn't carry them over, since the worker is rebuilt from its text. A worker that reads a variable it never declares or assigns is refused; see [How the kit checks them](#the-two-rules-for-worker-code).
 - Each job starts in your current location (the real folder, if you're on a `New-PSDrive` drive), in a fresh scope. A folder change or a variable one job makes, preference variables like `$ErrorActionPreference` included, doesn't carry over to the next job. Relative paths in .NET calls such as `[System.IO.File]::ReadAllText('x.txt')` still go by the process's working directory, as they do outside workers, so give .NET full paths.
 - `-MaxConcurrent` has no default; you choose it. `-AbortTimeoutSeconds` (how long Ctrl+C waits for running workers) defaults to 60.
@@ -638,9 +685,9 @@ powershell -NoProfile -File .\ParallelKit.Harness.ps1
 <details>
 <summary>What it prints, and the stress tests in Testing/</summary>
 
-It takes about five and a half minutes. It prints a `[PASS]`/`[FAIL]` line per check and exits 0 only if everything passed. A few checks send real Ctrl+C, Ctrl+Break and window-close events to child PowerShell processes in hidden consoles of their own, never to yours. Where a machine can't deliver those, they print `[SKIP]` with the reason instead; set `PK_HARNESS_NO_SKIP=1` to count skips as failures. A few `message handler failed` lines in the output are expected: some checks break the message handler on purpose to test the fallback. `-Section AO,BB` runs only those sections (and A, the setup), for working on one area; it isn't a full pass, and its last line says so.
+It takes about five and a half minutes. It prints a `[PASS]`/`[FAIL]` line per check and exits 0 only if everything passed. A few checks send real Ctrl+C, Ctrl+Break and window-close events to child PowerShell processes in hidden consoles of their own, never to yours. Where a machine can't deliver those, they print `[SKIP]` with the reason instead; set `PK_HARNESS_NO_SKIP=1` to count skips as failures. A few `message handler failed` lines in the output are expected: some checks break the message handler on purpose to test the fallback. `-Section AO,BB` runs only those sections (and A, the setup), for working on one area; it isn't a full pass, and its last line says so. `-AsModule` builds [the module](#as-a-module) and tests that instead of dot-sourcing the file; `-AsModule -Section MODULE` runs the sections where that can make a difference, in about a minute and a half.
 
-GitHub runs the same harness on Windows PowerShell 5.1 and on PowerShell 7 for every pull request and every change to `main`. It also runs the soak test below on both before each release ([runs](https://github.com/HalRiveria/PowerShell-ParallelKit/actions/workflows/soak.yml)). The other scripts in `Testing/` are run by hand.
+GitHub runs the same harness on Windows PowerShell 5.1 and on PowerShell 7 for every pull request and every change to `main`, and then those sections on the module. It also runs the soak test below on both before each release ([runs](https://github.com/HalRiveria/PowerShell-ParallelKit/actions/workflows/soak.yml)). The other scripts in `Testing/` are run by hand.
 
 `Testing/` holds the longer stress tests and checks behind some of what this README says. They aren't part of the test suite and aren't needed to use the kit:
 
@@ -752,7 +799,7 @@ Additions, changes, fixes, and other things that have been evaluated and decline
 - **Aliases for result fields.** An alias would show up as a second column in `Format-Table`, `Export-Csv` and JSON.
 - **Built-in structured logging (JSON Lines, lifecycle events).** `Set-PkMessageHandler` receives every message the kit writes, with its level, `-OnComplete` and `-ResultHandler` see each result, and `-JobFinalize` each finished job, so you can write whatever format you need from there. An event for every job, built in, would slow the engines on Windows PowerShell 5.1.
 - **Signing the release.** That needs a paid code-signing certificate. If your machines require signed scripts (`AllSigned`), sign the file with a certificate they trust, as [Setup](#setup) says.
-- **Separate checksums or build provenance.** The release asset is `ParallelKit.ps1` itself, attached straight from the tagged source with no build step, and GitHub shows a SHA-256 digest for it on the release page. Compare it with `Get-FileHash .\ParallelKit.ps1`.
+- **Separate checksums or build provenance.** The release asset is `ParallelKit.ps1` itself, attached straight from the tagged source with no build step, and GitHub shows a SHA-256 digest for it on the release page. Compare it with `Get-FileHash .\ParallelKit.ps1`. The module does have a build step, but the same `.ps1` always gives the same module, so you can build it and compare.
 - **Avoiding the private part of .NET the kit uses.** To create a program inside the Job Object, the kit briefly makes its output pipes inheritable, and holds .NET's own process-start lock meanwhile so that no other program PowerShell or .NET starts at that moment picks them up. That lock isn't public. If a future .NET moves it, the kit doesn't fail: it starts programs the older way, warns once, and `Initialize-ParallelKit` reports `StartMode` `AddedToJob` (see [Process-tree cleanup limitations](#process-tree-cleanup-limitations)). Doing without the lock would mean always using that older way, or risking output held open by an unrelated program.
 - **Fractional abort timeouts.** `-AbortTimeoutSeconds` is whole seconds; 2.5 is rounded to a whole number. `-TimeoutSeconds`, the time limit on a program, does take fractions.
 
