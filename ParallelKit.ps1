@@ -2046,15 +2046,16 @@ function Stop-PkExitedJobTree {
     # -KillTreeOnExit: once a job's program has exited, kills what it left
     # running, through its tree job. Does nothing while it runs, or for a .Proc
     # that isn't a Process. A program without a tree job (Windows wouldn't
-    # give it one, or the kit has no Job Object) can't be reached: that warns,
-    # once per process. One try only: the dispatcher's poll runs this every pass.
+    # give it one, the kit has no Job Object, or a custom starter started it)
+    # can't be reached: that warns, once per process. One try only: the
+    # dispatcher's poll runs this every pass.
     param([hashtable]$Job)
     $proc = $Job['Proc']
     if ($proc -isnot [System.Diagnostics.Process] -or $proc.HasExited -ne $true) { return }
     $Job['KillTree'] = $false
     if (-not [PkChildProcessJob]::HasTree($proc)) {
         if ([PkChildProcessJob]::ClaimNoTreeWarning()) {
-            Write-PkMessage ("[WARNING] -KillTreeOnExit can't stop what process " + $proc.Id + " left running: Windows didn't give it a Job Object of its own, so anything it started is left running. Shown once.") -Level Warn
+            Write-PkMessage ("[WARNING] -KillTreeOnExit can't stop what process " + $proc.Id + " left running: the program has no Job Object of its own (Windows refused one, the kit has no Job Object, or the kit didn't start it), so anything it started is left running. Shown once.") -Level Warn
         }
         return
     }
