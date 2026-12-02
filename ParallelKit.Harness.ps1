@@ -975,6 +975,11 @@ $results = [System.Collections.Generic.List[object]]::new()
 $out = Invoke-PkRunspaceBatch -MaxConcurrent 4 -JobParams (New-JobList -Jobs @(1..8 | ForEach-Object { @{ Id = $_ } })) `
     -WorkerScript { param([int]$Id) return $Id } -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.Aborted -and $results.Count -eq 0) ("runspace jobs: an abort requested before the run starts no worker (ran " + $results.Count + " of 8)")
+Reset-Harness
+Request-PkAbort
+$asked = @{ Count = 0 }
+$d = Invoke-PkProcessDispatch -MaxConcurrent 1 -GroupProvider { $asked.Count++; return $null }.GetNewClosure() -JobBuilder { param($g) } -JobFinalize { param($job, $pending) }
+Test-Assert ($d.Aborted -and $asked.Count -eq 0) ("dispatch: an abort requested before the run asks -GroupProvider for nothing (asked " + $asked.Count + " times)")
 
 Reset-Harness
 $results = [System.Collections.Generic.List[object]]::new()
@@ -1767,13 +1772,14 @@ Test-Assert $threw "a negative -TimeoutSeconds is refused"
 
 # An aborted group still gets -GroupCompleteCallback (the README warns about
 # this - a caller zipping a folder there must check for the abort first).
+# The abort comes once the group is built: one already in force means no
+# group is asked for at all.
 Reset-Harness
-Request-PkAbort
 $called = @{ Count = 0; SawAbort = $false }
 $feed = @{ Given = $false }
 $d = Invoke-PkProcessDispatch -MaxConcurrent 1 `
     -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure() `
-    -JobBuilder { param($g) return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }.GetNewClosure() `
+    -JobBuilder { param($g) Request-PkAbort; return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }.GetNewClosure() `
     -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job } `
     -GroupCompleteCallback { param($g) $called.Count++; $called.SawAbort = [bool](Test-PkCancelRequested) }.GetNewClosure()
 Test-Assert ($d.Aborted -and $called.Count -eq 1 -and $called.SawAbort) "an aborted group still gets its -GroupCompleteCallback, and Test-PkCancelRequested is true inside it"
