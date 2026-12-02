@@ -5953,7 +5953,8 @@ try {
 }
 $bmExported = @($bmManifest.ExportedFunctions.Keys)
 $bmDiffer = @($publicFunctions | Where-Object { $bmExported -notcontains $_ }) + @($bmExported | Where-Object { $publicFunctions -notcontains $_ })
-Test-Assert ($bmManifest.Version -eq [version]$bmModuleVersion -and $bmDiffer.Count -eq 0 -and $bmManifest.PowerShellVersion -eq [version]'5.1') ("its manifest is valid, with the kit's version and public functions, in a folder named after its version (" + $bmManifest.Version + "; differ: " + ($bmDiffer -join ', ') + $bmManifestError + ")")
+if ($bmManifestError) { $bmDiffer = @('none read: ' + $bmManifestError) }
+Test-Assert ($bmManifestError -eq '' -and $bmManifest.Version -eq [version]$bmModuleVersion -and $bmDiffer.Count -eq 0 -and $bmManifest.PowerShellVersion -eq [version]'5.1') ("its manifest is valid, with the kit's version and public functions, in a folder named after its version (" + $bmManifest.Version + "; differ: " + ($bmDiffer -join ', ') + ")")
 Test-Assert (@('PSEdition_Desktop', 'PSEdition_Core', 'Windows' | Where-Object { $bmManifest.Tags -notcontains $_ }).Count -eq 0 -and $bmManifest.Author -eq 'HalRiveria' -and $bmManifest.Guid -eq [guid]'1a05c60a-cafb-4e52-98e8-dd52affd2d61') ("and its identity: GUID, author and tags (" + ($bmManifest.Tags -join ', ') + ")")
 # Three parts in the manifest's version, whatever the kit's has: a folder
 # named after a two-part one isn't where 5.1's Install-Module puts it.

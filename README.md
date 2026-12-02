@@ -180,7 +180,7 @@ Import-Module C:\Modules\ParallelKit
 
 Installed, or built into a `ParallelKit` folder somewhere on `$env:PSModulePath`, `Import-Module ParallelKit` finds it by name, and so does a call to any of its functions without importing it first. The rest of this README applies either way.
 
-The module's version has three parts: for the kit's 4.0 (what `Initialize-ParallelKit` reports), `Get-Module ParallelKit` shows 4.0.0, and that's the version `Import-Module -RequiredVersion` takes.
+The module's version always has three parts: the kit's X.Y (what `Initialize-ParallelKit` reports) is the module's X.Y.0, and an X.Y.Z version stays as it is. So for 4.0, `Get-Module ParallelKit` shows 4.0.0, and that's the version `Import-Module -RequiredVersion` takes.
 
 <details>
 <summary>If the import is refused</summary>
