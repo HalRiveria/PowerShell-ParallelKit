@@ -26,6 +26,8 @@ jobs:
       # A fresh powershell.exe so the kit's compiled types load clean.
       - name: Run ParallelKit.Harness.ps1
         shell: powershell
+        env:
+          PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1
           exit $LASTEXITCODE
@@ -33,9 +35,24 @@ jobs:
       # The same in harness-pwsh below: keep the two in step.
       - name: Run the loading sections on the module
         shell: powershell
+        env:
+          PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
           exit $LASTEXITCODE
+
+      # A section AH case that ran past its time limit leaves a full dump of
+      # its process there, for a debugger. Nothing is uploaded if none did.
+      # The same in harness-pwsh below and both jobs of module.yml. The folder
+      # is set per step because a job's env can't use the runner context.
+      - name: Upload the dumps of cases that hung
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: harness-dumps-5.1
+          path: ${{ runner.temp }}\pk-harness-dumps
+          if-no-files-found: ignore
+          retention-days: 7
 
   # PowerShell 7 on Windows is supported alongside 5.1, so this is a required
   # check too.
@@ -48,15 +65,28 @@ jobs:
 
       - name: Run ParallelKit.Harness.ps1 under pwsh
         shell: pwsh
+        env:
+          PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
         run: |
           & pwsh -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1
           exit $LASTEXITCODE
 
       - name: Run the loading sections on the module under pwsh
         shell: pwsh
+        env:
+          PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
         run: |
           & pwsh -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
           exit $LASTEXITCODE
+
+      - name: Upload the dumps of cases that hung
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: harness-dumps-pwsh
+          path: ${{ runner.temp }}\pk-harness-dumps
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The C# in Source/: ParallelKit.ps1 carries the same code, and it compiles
   # with no warnings as C# 5 with the .NET Framework's compiler (Add-Type's on

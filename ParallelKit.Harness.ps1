@@ -3434,10 +3434,94 @@ Write-Host ""
 if (Test-HarnessSection 'AH' "'continue' or 'break' in a callback stays in the callback") {
 
 # PowerShell sends continue/break to the nearest loop on the call stack, which
-# for a callback is one of the kit's own. Each case runs in its own
-# [PowerShell] so one that hangs fails after a timeout instead of hanging the
-# suite. In each, KEYWORD becomes the keyword; the case sets $kwOk and
-# $kwDetail. The kit must finish the run correctly and warn once.
+# for a callback is one of the kit's own. Each case runs in a PowerShell
+# process of its own, so one that hangs fails after a time limit and names the
+# case, instead of hanging the suite: a [PowerShell] in this process couldn't
+# promise that, since its Stop() waits for the case and can block for good. In
+# each, KEYWORD becomes the keyword; the case sets $kwOk and $kwDetail. The kit
+# must finish the run correctly and warn once.
+function Invoke-HarnessCaseProcess {
+    # Runs a program, for the cases a fresh PowerShell of the harness's own
+    # version, and waits up to $TimeoutMs. Not through the kit, which is what's
+    # under test. On a timeout it first records what the process was doing (its
+    # child processes, and a dump when $DumpPath is given), then kills it and
+    # its tree by PID.
+    param([string]$FilePath, [string]$Arguments, [int]$TimeoutMs, [string]$DumpPath = '')
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($FilePath, $Arguments)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $r = @{ TimedOut = $false; ExitCode = $null; Stdout = ''; Stderr = ''; Pid = $p.Id; Children = @(); Dump = ''; DumpError = ''; Gone = $true }
+    if ($p.WaitForExit($TimeoutMs)) {
+        $p.WaitForExit()
+        $r.ExitCode = $p.ExitCode
+    } else {
+        $r.TimedOut = $true
+        # The kill happens whatever the notes before it do: the harness runs
+        # with errors stopping it, and a hung case must not outlive it.
+        try {
+            try {
+                $r.Children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $p.Id) | ForEach-Object { @{ Name = [string]$_.Name; Pid = [int]$_.ProcessId } })
+            } catch { $r.Children = @(@{ Name = ("(not listed: " + $_.Exception.Message + ")"); Pid = 0 }) }
+            if ($DumpPath) { $r.DumpError = Write-HarnessDump -Process $p -Path $DumpPath; if (-not $r.DumpError) { $r.Dump = $DumpPath } }
+        } finally {
+            $null = & taskkill.exe /PID $p.Id /T /F 2>&1
+            $r.Gone = $p.WaitForExit(10000)
+        }
+    }
+    # The pipes close once the process and anything that inherited them are gone.
+    if ($outTask.Wait(5000)) { $r.Stdout = $outTask.Result }
+    if ($errTask.Wait(5000)) { $r.Stderr = $errTask.Result }
+    $p.Dispose()
+    return $r
+}
+function Write-HarnessDump {
+    # A full-memory minidump of a process that hung, for a debugger: WinDbg
+    # with SOS for powershell.exe, dotnet-dump for pwsh. Returns '' or why it
+    # wasn't written.
+    param([System.Diagnostics.Process]$Process, [string]$Path)
+    try {
+        if (-not ('PkHarnessDump' -as [type])) {
+            Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PkHarnessDump { [DllImport("dbghelp.dll", SetLastError = true)] public static extern bool MiniDumpWriteDump(IntPtr hProcess, uint processId, IntPtr hFile, uint dumpType, IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam); }'
+        }
+        $null = [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Path))
+        $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            # Full memory, handles, unloaded modules, memory and thread info.
+            $ok = [PkHarnessDump]::MiniDumpWriteDump($Process.Handle, [uint32]$Process.Id, $fs.SafeFileHandle.DangerousGetHandle(), [uint32]0x1826, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+            $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        } finally { $fs.Dispose() }
+        if (-not $ok) { [System.IO.File]::Delete($Path); return ("MiniDumpWriteDump failed: 0x" + $code.ToString('X8')) }
+        return ''
+    } catch { return ("no dump: " + $_.Exception.Message) }
+}
+# Where a case that hangs leaves its dump. CI uploads this folder when the
+# harness fails.
+$kwDumpDir = if ($env:PK_HARNESS_DUMP_DIR) { $env:PK_HARNESS_DUMP_DIR } else { Join-Path $env:TEMP 'pk-harness-dumps' }
+$kwWork = Join-Path $env:TEMP ("pk-harness-ah-" + $PID)
+$null = [System.IO.Directory]::CreateDirectory($kwWork)
+
+# The time limit itself, on a case that can't be stopped from inside: a .NET
+# wait with no timeout, with a ping.exe of its own running.
+$kwHangScript = Join-Path $kwWork 'hang.ps1'
+[System.IO.File]::WriteAllText($kwHangScript, "`$i = [System.Diagnostics.ProcessStartInfo]::new('" + $pingExe + "', '-n 30 127.0.0.1')`r`n`$i.UseShellExecute = `$false; `$i.CreateNoWindow = `$true; `$i.RedirectStandardOutput = `$true`r`n`$c = [System.Diagnostics.Process]::Start(`$i)`r`n'started ' + `$c.Id`r`n`$null = [System.Threading.ManualResetEvent]::new(`$false).WaitOne()`r`n")
+$kwSw = [System.Diagnostics.Stopwatch]::StartNew()
+$kwHang = Invoke-HarnessCaseProcess -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $kwHangScript + '"') -TimeoutMs 3000
+$kwHangSecs = [math]::Round($kwSw.Elapsed.TotalSeconds, 1)
+$kwHangPing = @($kwHang.Children | Where-Object { $_.Name -eq 'PING.EXE' })
+$kwHangLeft = @($kwHangPing | Where-Object { $null -ne (Get-Process -Id $_.Pid -ErrorAction SilentlyContinue) })
+Test-Assert ($kwHang.TimedOut -and $kwHang.Gone -and $kwSw.Elapsed.TotalSeconds -lt 20 -and $kwHang.Stdout -like 'started *') ("a case that can't be stopped is cut off at its time limit, with its output so far (" + $kwHangSecs + " s, gone: " + $kwHang.Gone + ", output: " + $kwHang.Stdout.Trim() + ")")
+Test-Assert ($kwHangPing.Count -eq 1 -and $kwHangLeft.Count -eq 0) ("its child processes are listed, and killed with it (ping listed " + $kwHangPing.Count + "x, left running " + $kwHangLeft.Count + ")")
+# The dump, on ping.exe as the program that runs too long: a full dump of a
+# PowerShell is hundreds of MB, one of ping a few.
+$kwDumpFile = Join-Path $kwWork 'check.dmp'
+$kwDumped = Invoke-HarnessCaseProcess -FilePath $pingExe -Arguments '-n 30 127.0.0.1' -TimeoutMs 1000 -DumpPath $kwDumpFile
+$kwDumpSize = if (Test-Path -LiteralPath $kwDumpFile) { (Get-Item -LiteralPath $kwDumpFile).Length } else { 0 }
+Test-Assert ($kwDumped.TimedOut -and $kwDumped.Gone -and $kwDumped.Dump -eq $kwDumpFile -and $kwDumpSize -gt 100KB) ("a program over its time limit is dumped before it's killed (" + [math]::Round($kwDumpSize / 1MB, 1) + " MB, gone: " + $kwDumped.Gone + $(if ($kwDumped.DumpError) { ", " + $kwDumped.DumpError } else { '' }) + ")")
 $kwPrelude = @'
 $kwMessages = [System.Collections.Generic.List[string]]::new()
 Set-PkMessageHandler { param($Message, $Level) $kwMessages.Add($Message) }.GetNewClosure()
@@ -3537,27 +3621,22 @@ $kwOk = ($b.Results.Count -eq 4 -and $kwList.Count -ge 2); $kwDetail = "results 
 }
 $kwEpilogue = @'
 $kwWarnings = @($kwMessages | Where-Object { $_ -like "*'continue' or 'break'*" })
-[pscustomobject]@{ Ok = [bool]$kwOk; Detail = [string]$kwDetail; Warned = $kwWarnings.Count; Text = ($kwWarnings -join ' | ') }
+[System.IO.File]::WriteAllText('RESULT', ([pscustomobject]@{ Ok = [bool]$kwOk; Detail = [string]$kwDetail; Warned = $kwWarnings.Count; Text = ($kwWarnings -join ' | ') } | ConvertTo-Json -Compress))
 '@
-$kwSavedHandler = [PkState]::MessageHandler
+$kwScriptPath = Join-Path $kwWork 'case.ps1'
+$kwResultPath = Join-Path $kwWork 'result.json'
+$kwLimitSecs = 30
 foreach ($kwName in $kwCases.Keys) {
     foreach ($kwKeyword in 'continue', 'break') {
-        $kwScript = ". '" + $kitPath + "'`r`n" + $kwPrelude + "`r`n" + $kwCases[$kwName].Replace('KEYWORD', $kwKeyword) + "`r`n" + $kwEpilogue
-        $ps = [PowerShell]::Create()
-        $null = $ps.AddScript($kwScript)
-        $async = $ps.BeginInvoke()
-        $kwFinished = $async.AsyncWaitHandle.WaitOne(20000)
+        $kwScript = ". '" + $kitPath + "'`r`n" + $kwPrelude + "`r`n" + $kwCases[$kwName].Replace('KEYWORD', $kwKeyword) + "`r`n" + $kwEpilogue.Replace('RESULT', $kwResultPath.Replace("'", "''"))
+        [System.IO.File]::WriteAllText($kwScriptPath, $kwScript)
+        [System.IO.File]::Delete($kwResultPath)
+        $kwDump = Join-Path $kwDumpDir ("ah-" + ($kwName -replace '[^A-Za-z0-9]+', '-').Trim('-') + "-" + $kwKeyword + "-" + $PID + ".dmp")
+        $kwRun = Invoke-HarnessCaseProcess -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $kwScriptPath + '"') -TimeoutMs ($kwLimitSecs * 1000) -DumpPath $kwDump
+        $kwFinished = -not $kwRun.TimedOut
         $kwOut = $null
-        $kwError = ''
-        if ($kwFinished) {
-            try { $kwOut = @($ps.EndInvoke($async)) | Select-Object -Last 1 } catch { $kwError = [string]$_ }
-        } else {
-            $ps.Stop()
-        }
-        $kwConsole = (@($ps.Streams.Information) | ForEach-Object { [string]$_ }) -join ' '
-        $ps.Dispose()
-        # The case set its own handler in this process's shared state: put the harness's back.
-        [PkState]::MessageHandler = $kwSavedHandler
+        if ($kwFinished -and (Test-Path -LiteralPath $kwResultPath)) { $kwOut = [System.IO.File]::ReadAllText($kwResultPath) | ConvertFrom-Json }
+        $kwConsole = $kwRun.Stdout
         if ($kwName -eq 'message handler') {
             # Its warning can't go through the handler that broke, so it goes
             # to the console, once however many messages the handler got.
@@ -3570,10 +3649,22 @@ foreach ($kwName in $kwCases.Keys) {
             $kwExpected = $kwEngine + ': ' + ($kwName -split ' ')[0] + " used 'continue' or 'break'"
             $kwWarned = ($null -ne $kwOut -and $kwOut.Warned -eq 1 -and $kwOut.Text.StartsWith($kwExpected))
         }
-        $kwDetailText = if ($null -ne $kwOut) { $kwOut.Detail + ", warnings " + $kwOut.Warned + ": " + $kwOut.Text } elseif ($kwFinished) { "error: " + $kwError } else { "still running after 20 s" }
+        if ($null -ne $kwOut) { $kwDetailText = $kwOut.Detail + ", warnings " + $kwOut.Warned + ": " + $kwOut.Text }
+        elseif ($kwFinished) { $kwDetailText = "no result, exit " + $kwRun.ExitCode + ": " + ($kwRun.Stderr.Trim() -replace '\s+', ' ') }
+        else {
+            # What it was doing when it was stopped: the programs it had
+            # running (not its console's conhost), and where its dump is.
+            $kwKids = @($kwRun.Children | Where-Object { $_.Name -ne 'conhost.exe' } | ForEach-Object { $_.Name + " " + $_.Pid }) -join ', '
+            if (-not $kwKids) { $kwKids = 'none' }
+            $kwDumpText = if ($kwRun.Dump) { "dump " + $kwRun.Dump } else { $kwRun.DumpError }
+            $kwDetailText = "still running after " + $kwLimitSecs + " s, killed (gone: " + $kwRun.Gone + "); its programs: " + $kwKids + "; " + $kwDumpText
+        }
         Test-Assert ($kwFinished -and $null -ne $kwOut -and $kwOut.Ok -and $kwWarned) ("'" + $kwKeyword + "' in " + $kwName + " ends only the callback, with one warning (" + $kwDetailText + ")")
     }
 }
+# A file there can still be held for a moment (a virus scan of the dump, say):
+# a temp folder left behind isn't worth stopping the harness for.
+try { Remove-Item -LiteralPath $kwWork -Recurse -Force } catch { Write-Host ("  (left " + $kwWork + ": " + $_.Exception.Message + ")") }
 
 # The wrap hands back what a callback returned as it was: a one-element
 # array returned whole (`,@(...)`) is still that array.
