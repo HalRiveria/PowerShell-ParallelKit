@@ -6077,6 +6077,55 @@ Test-Assert ($bmOtherBuild.Results[0].ExitCode -eq 0 -and $bmStaleOut -like '*re
 Write-Host ""
 }
 
+# ==============================================================================
+if (Test-HarnessSection 'BN' "the C# in Source/ and in ParallelKit.ps1 match") {
+# The C# is edited in Source/*.cs, and Build/Update-ParallelKitCSharp.ps1
+# copies it into ParallelKit.ps1's Add-Type blocks. Its checks are tested on a
+# copy of the kit and its sources in %TEMP%. Compiling (-Compile) needs the
+# .NET SDK, so it's checked by CI's C# job, not here.
+$bnScript = Join-Path $PSScriptRoot 'Build\Update-ParallelKitCSharp.ps1'
+$null = & $bnScript -Check 6>$null
+Test-Assert ($LASTEXITCODE -eq 0) "ParallelKit.ps1's C# matches Source/*.cs (Build/Update-ParallelKitCSharp.ps1 -Check)"
+
+$bnDir = Join-Path $env:TEMP ("pk-harness-bn-" + $PID)
+try {
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $bnDir 'Source')
+    Copy-Item -LiteralPath $kitPs1 -Destination $bnDir
+    Copy-Item -Path (Join-Path $PSScriptRoot 'Source\*.cs') -Destination (Join-Path $bnDir 'Source')
+    $bnKit = Join-Path $bnDir 'ParallelKit.ps1'
+    $bnCs = Join-Path $bnDir 'Source\PkConsoleQuickEdit.cs'
+    $bnKitText = [System.IO.File]::ReadAllText($bnKit)
+    $bnCsText = [System.IO.File]::ReadAllText($bnCs)
+
+    # An edit to one .cs file: -Check fails, the update copies that one line
+    # into its own block and nothing else, and -Check passes again.
+    [System.IO.File]::WriteAllText($bnCs, $bnCsText.Replace('using System;', 'using System; // pk-harness-bn'))
+    $null = & $bnScript -Root $bnDir -Check 6>$null
+    $bnStale = $LASTEXITCODE
+    $null = & $bnScript -Root $bnDir 6>$null
+    $bnUpdated = [System.IO.File]::ReadAllText($bnKit)
+    $null = & $bnScript -Root $bnDir -Check 6>$null
+    $bnFresh = $LASTEXITCODE
+    $bnAt = $bnKitText.IndexOf('using System;', $bnKitText.IndexOf("'PkConsoleQuickEdit'"))
+    $bnExpected = $bnKitText.Substring(0, $bnAt) + 'using System; // pk-harness-bn' + $bnKitText.Substring($bnAt + 'using System;'.Length)
+    Test-Assert ($bnStale -eq 1 -and $bnFresh -eq 0 -and $bnUpdated -ceq $bnExpected) ("an edited .cs file: -Check fails (exit " + $bnStale + "), the update changes only that line in its block (" + ($bnUpdated -ceq $bnExpected) + "), then -Check passes (exit " + $bnFresh + ")")
+
+    # Refused, with a message: a line starting with '@, which would end the
+    # here-string, and a block left without its file.
+    [System.IO.File]::WriteAllText($bnCs, $bnCsText + "'@`r`n")
+    $bnTerminator = ''
+    try { $null = & $bnScript -Root $bnDir 6>$null } catch { $bnTerminator = [string]$_ }
+    [System.IO.File]::WriteAllText($bnCs, $bnCsText)
+    Rename-Item -LiteralPath $bnCs -NewName 'PkConsoleQuickEdit.txt'
+    $bnMissing = ''
+    try { $null = & $bnScript -Root $bnDir 6>$null } catch { $bnMissing = [string]$_ }
+    Test-Assert ($bnTerminator -like "*line starting with '@*" -and $bnMissing -like '*has 3 Add-Type block(s) and Source has 2 .cs file(s)*' -and [System.IO.File]::ReadAllText($bnKit) -ceq $bnUpdated) ("the update refuses a line starting with '@ and a block without its file, and leaves ParallelKit.ps1 alone (" + $bnTerminator + " / " + $bnMissing + ")")
+} finally {
+    Remove-Item -LiteralPath $bnDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host ""
+}
+
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
 if ($null -ne $moduleDir) {
