@@ -4765,6 +4765,33 @@ $rdLeft = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Obje
 foreach ($l in $rdLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
 Test-Assert ($rdError -like '*could not start*' -and $rdLeft.Count -eq 0) ("a program whose output readers fail to build is ended and the start reported as failed (" + $rdLeft.Count + " left running, error: " + $rdError + ")")
 
+# Nor is one whose readers can't start once it runs (no thread to be had): on
+# both start paths, whichever reader fails, the start fails and the program
+# and what it started are ended. Each case's ping has its own -w, to find it.
+$rsW = 4240
+foreach ($rsPath in 'CreatedInJob', 'Process.Start', 'batch') {
+    foreach ($rsAfter in 0, 1) {
+        if ($rsPath -eq 'batch' -and $rsAfter -eq 0) { continue }
+        $rsW++
+        $rsArgs = '/d /c ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
+        $rsError = $null
+        [PkChildProcessJob]::TestUseProcessStart = ($rsPath -eq 'Process.Start')
+        [PkStreamReadTask]::TestFailRunAfter = $rsAfter
+        try {
+            if ($rsPath -eq 'batch') { $rsError = [string](Invoke-PkProcessBatch -Commands @(@{ FilePath = $cmdExe; Arguments = $rsArgs })).Results[0].StartError }
+            else { $null = Start-PkProcess -FilePath $cmdExe -Arguments $rsArgs }
+        } catch { $rsError = [string]$_ } finally { [PkStreamReadTask]::TestFailRunAfter = -1; [PkChildProcessJob]::TestUseProcessStart = $false }
+        $rsWait = [System.Diagnostics.Stopwatch]::StartNew()
+        do {
+            $rsLeft = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' OR Name='cmd.exe'" | Where-Object { [string]$_.CommandLine -like ('*-w ' + $rsW + ' 127.0.0.1*') })
+            if ($rsLeft.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 100
+        } while ($rsWait.ElapsedMilliseconds -lt 5000)
+        foreach ($l in $rsLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+        Test-Assert ($rsError -like '*could not start*' -and $rsLeft.Count -eq 0) ("a program whose " + @('stdout', 'stderr')[$rsAfter] + " reader can't start is ended and the start reported as failed, " + $rsPath + " (" + $rsLeft.Count + " left running, error: " + $rsError + ")")
+    }
+}
+
 # Initialize-ParallelKit reports the kit's version and how it starts programs.
 $ipHeader = [regex]::Match([System.IO.File]::ReadAllText($kitSource), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
 $ipError = $null; $ip = $null; $ipAdded = $null
@@ -5815,11 +5842,25 @@ try {
     Test-HarnessKillTree 'a custom starter' { Invoke-HarnessTreeDispatch @{ KillTreeOnExit = $true; JobStarter = $bjStarter } @{} $bjHeld }
     Test-HarnessKillTree 'a custom poll' { Invoke-HarnessTreeDispatch @{ KillTreeOnExit = $true; JobPollCompleted = { param($j) return $j['Proc'].HasExited } } @{} $bjHeld }
 
-    # A program without a tree job is left alone, with no warning.
-    Reset-Harness
+    # A program without a tree job can't have what it left killed: it's left
+    # alone, with one warning naming -KillTreeOnExit, once per process. With
+    # the kit's tree job turned off, or Windows refusing it, in each engine.
+    $bjNoTree = @(
+        @{ Name = 'no tree job, batch'; Hook = 'TestNoTreeJob'; Run = { Invoke-HarnessTreeBatch @{ KillTreeOnExit = $true; StreamTimeoutMs = 500 } @{} $bjHeld } }
+        @{ Name = 'no tree job, dispatcher'; Hook = 'TestNoTreeJob'; Run = { Invoke-HarnessTreeDispatch @{ KillTreeOnExit = $true; StreamTimeoutMs = 500 } @{} $bjHeld } }
+        @{ Name = 'tree job refused, one program'; Hook = 'TestRefuseTreeJob'; Run = { Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $bjHeld -KillTreeOnExit -StreamTimeoutMs 500 } }
+    )
+    foreach ($bjCase in $bjNoTree) {
+        Reset-Harness
+        [PkChildProcessJob]::TestResetJobWarnings()
+        [PkChildProcessJob]::($bjCase.Hook) = $true
+        try { Test-HarnessKillTree $bjCase.Name $bjCase.Run -Left } finally { [PkChildProcessJob]::($bjCase.Hook) = $false }
+        $bjWarned = @($script:messages | Where-Object { $_.Level -eq 'Warn' -and $_.Message -like '*-KillTreeOnExit*' })
+        Test-Assert ($script:messages.Count -eq 1 -and $bjWarned.Count -eq 1) ("and says so in one warning naming -KillTreeOnExit (" + $script:messages.Count + " message(s): " + (@($script:messages | ForEach-Object { $_.Message }) -join ' | ') + ")")
+    }
     [PkChildProcessJob]::TestNoTreeJob = $true
-    try { Test-HarnessKillTree 'no tree job' { Invoke-HarnessTreeBatch @{ KillTreeOnExit = $true; StreamTimeoutMs = 500 } @{} $bjHeld } -Left } finally { [PkChildProcessJob]::TestNoTreeJob = $false }
-    Test-Assert ($script:messages.Count -eq 0) ("and nothing is said about it (" + $script:messages.Count + " message(s))")
+    try { Test-HarnessKillTree 'no tree job, a second time' { Invoke-HarnessTreeBatch @{ KillTreeOnExit = $true; StreamTimeoutMs = 500 } @{} $bjHeld } -Left } finally { [PkChildProcessJob]::TestNoTreeJob = $false }
+    Test-Assert (@($script:messages | Where-Object { $_.Message -like '*-KillTreeOnExit*' }).Count -eq 1) ("and only once per process (" + @($script:messages | Where-Object { $_.Message -like '*-KillTreeOnExit*' }).Count + " warning(s) after a second program)")
 
     # A force-stop: the program has exited, but the caller's poll never says
     # done, so neither the poll nor Complete-PkProcess kills what it left.
