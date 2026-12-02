@@ -57,3 +57,20 @@ jobs:
         run: |
           & pwsh -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
           exit $LASTEXITCODE
+
+  # The C# in Source/: ParallelKit.ps1 carries the same code, and it compiles
+  # with no warnings as C# 5 with the .NET Framework's compiler (Add-Type's on
+  # Windows PowerShell 5.1), and with the .NET SDK for the .NET pwsh runs on,
+  # with the analyzer rules the script lists.
+  csharp:
+    name: C#
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check and compile Source/*.cs
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build\Update-ParallelKitCSharp.ps1 -Check -Compile
+          exit $LASTEXITCODE

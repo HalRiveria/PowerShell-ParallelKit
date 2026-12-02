@@ -37,6 +37,8 @@ New-Module -Name ParallelKit -ErrorAction Stop -ScriptBlock {
 # ==============================================================================
 #  Native types (guarded so the kit can be loaded more than once)
 # ==============================================================================
+# The C# below is copied from Source/<Type>.cs by
+# Build/Update-ParallelKitCSharp.ps1: edit it there, then run that script.
 
 if (-not ([System.Management.Automation.PSTypeName]'PkConsoleCtrl').Type) {
     Add-Type -TypeDefinition @'
