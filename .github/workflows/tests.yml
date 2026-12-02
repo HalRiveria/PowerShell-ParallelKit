@@ -20,7 +20,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Windows PowerShell 5.1 (shell: powershell), the version the kit targets.
       # A fresh powershell.exe so the kit's compiled types load clean.
@@ -44,7 +44,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run ParallelKit.Harness.ps1 under pwsh
         shell: pwsh
@@ -67,7 +67,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check and compile Source/*.cs
         shell: powershell
