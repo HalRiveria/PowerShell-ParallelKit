@@ -2735,6 +2735,13 @@ function Invoke-PkProcessDispatchCore {
     while ((-not $pkCancelToken.IsCancellationRequested) -and `
            (-not $pkProviderExhausted -or $pkActiveGroupCount -gt 0 -or $pkPending.Count -gt 0 -or $pkRunning.Count -gt 0)) {
 
+        # An abort only raises a flag; Test-PkAbortSignal is what cancels the
+        # token. Checked first, so an abort raised since the last pass (by
+        # -JobFinalize, -GroupCompleteCallback, Ctrl+C during the wait) asks
+        # -GroupProvider for nothing more. The flag read is cheaper than a
+        # function call.
+        if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
+
         for ($pkH = $pkHeldGroups.Count - 1; $pkH -ge 0; $pkH--) {
             $pkReleased = Invoke-PkCallback -PkCallback $pkGroupReleaseCheck -PkArgs @(,$pkHeldGroups[$pkH]) -PkName '-GroupReleaseCheck' -PkContext $pkCallbackContext
             # Only the check's last value counts, as with -JobPollCompleted: a
@@ -2802,6 +2809,8 @@ function Invoke-PkProcessDispatchCore {
             $pkCbDone = $false
             $null = do { & $pkPollCallback @($pkRunning); $pkCbDone = $true } while ($false)
             if (-not $pkCbDone) { Write-PkCallbackLoopWarning -PkName '-PollCallback' -PkContext $pkCallbackContext }
+            # And again, so an abort it raised starts nothing on this pass.
+            if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
         }
 
         while ($pkPending.Count -gt 0 -and (-not $pkCancelToken.IsCancellationRequested) -and `
@@ -3803,7 +3812,13 @@ function Invoke-PkRunspaceBatch {
 
         while ((-not $scanExhausted -or $handles.Count -gt 0) -and -not $Cts.Token.IsCancellationRequested) {
 
-            while (-not $scanExhausted -and $handles.Count -lt $MaxConcurrent -and -not $Cts.Token.IsCancellationRequested) {
+            # An abort only raises a flag; Test-PkAbortSignal is what cancels
+            # the token. Checked before launching, so an abort raised since the
+            # last check (before the run, or by a -ResultHandler) starts
+            # nothing more, and per job, for one -NextJobProvider raises. The
+            # flag read is cheaper than a function call.
+            if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
+            while (-not $scanExhausted -and $handles.Count -lt $MaxConcurrent -and -not $Cts.Token.IsCancellationRequested -and -not [PkConsoleCtrl]::AbortRequested) {
                 if ($null -ne $JobParams) {
                     if ($fixedListIndex -lt $JobParams.Count) {
                         $nextJob = $JobParams[$fixedListIndex]
