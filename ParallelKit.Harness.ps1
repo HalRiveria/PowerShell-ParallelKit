@@ -3989,6 +3989,9 @@ function Get-HarnessUnguardedCallbacks {
         $flagPattern = [regex]::Escape($flag) + '(?![\w:])'
         $statement = $loop
         if ($loop.Parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $statement = $loop.Parent }
+        # `$x = @(do { ... } while ($false))`, which counts the values the
+        # callback output (-GroupProvider's call).
+        elseif ($loop.Parent.Parent -is [System.Management.Automation.Language.ArrayExpressionAst] -and $loop.Parent.Statements.Count -eq 1 -and $loop.Parent.Parent.Parent.Parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $statement = $loop.Parent.Parent.Parent.Parent }
         $siblings = $statement.Parent.Statements
         $index = $siblings.IndexOf($statement)
         # The last statement before the call that mentions the flag resets it.
@@ -4419,6 +4422,44 @@ $null = Invoke-PkProcessDispatch -MaxConcurrent 1 `
     -JobBuilder { param($g) $glSeen.Add($g); return @() }.GetNewClosure() `
     -JobFinalize { param($job, $pending) }
 Test-Assert ($glSeen.Count -eq 1 -and $glSeen[0] -is [array] -and ($glSeen[0] -join ',') -eq 'a,b,c' -and $script:messages.Count -eq 0) ("-GroupProvider returning ,@('a', 'b', 'c') gives one group holding the list, without a warning (" + $glSeen.Count + " group(s))")
+
+# -GroupProvider outputting several values in one call: they're one group, as
+# without the comma, and the run warns once, with how many arrived. One value,
+# $null, nothing, and a list returned with a comma (one value, even holding one
+# item) aren't warned about. Each provider gives two groups, if it gives any.
+$gvCases = [ordered]@{
+    'one value'                   = @{ Provider = { if ($gv.Calls++ -ge 2) { return $null }; return ('g' + $gv.Calls) }; Groups = 'g1|g2'; Count = 0 }
+    '$null'                       = @{ Provider = { return $null }; Groups = ''; Count = 0 }
+    'nothing'                     = @{ Provider = { }; Groups = ''; Count = 0 }
+    'a list with the comma'       = @{ Provider = { if ($gv.Calls++ -ge 2) { return $null }; return ,@('a', 'b') }; Groups = '[a,b]|[a,b]'; Count = 0 }
+    'a one-item list, comma'      = @{ Provider = { if ($gv.Calls++ -ge 2) { return $null }; return ,@('a') }; Groups = '[a]|[a]'; Count = 0 }
+    'a stray value and the group' = @{ Provider = { if ($gv.Calls++ -ge 2) { return $null }; $gv.Log.Add('x'); return ('g' + $gv.Calls) }; Groups = '[0,g1]|[1,g2]'; Count = 2 }
+    'a list without the comma'    = @{ Provider = { if ($gv.Calls++ -ge 2) { return $null }; return @('a', 'b', 'c') }; Groups = '[a,b,c]|[a,b,c]'; Count = 3 }
+}
+foreach ($gvName in $gvCases.Keys) {
+    Reset-Harness
+    $gvCase = $gvCases[$gvName]
+    $gv = @{ Calls = 0; Log = [System.Collections.ArrayList]::new() }
+    $gvSeen = [System.Collections.Generic.List[string]]::new()
+    $null = Invoke-PkProcessDispatch -MaxConcurrent 1 -GroupProvider $gvCase.Provider.GetNewClosure() `
+        -JobBuilder { param($g) if ($g -is [array]) { $gvSeen.Add('[' + ($g -join ',') + ']') } else { $gvSeen.Add([string]$g) }; return @() }.GetNewClosure() `
+        -JobFinalize { param($job, $pending) }
+    $gvWarnings = @($script:messages | Where-Object { $_.Level -eq 'Warn' })
+    $gvText = ($gvWarnings | ForEach-Object { $_.Message }) -join ' / '
+    $gvOk = (($gvSeen -join '|') -eq $gvCase.Groups)
+    if ($gvCase.Count -eq 0) { $gvOk = $gvOk -and $gvWarnings.Count -eq 0 }
+    else { $gvOk = $gvOk -and $gvWarnings.Count -eq 1 -and $gvText -like ('*-GroupProvider output ' + $gvCase.Count + ' values*') -and $gvText -like '*$null = ...*' -and $gvText -like '*return ,$list*' }
+    Test-Assert $gvOk ("-GroupProvider giving " + $gvName + ": groups " + ($gvSeen -join '|') + ", " + $gvWarnings.Count + " warning(s)" + $(if ($gvText) { ': ' + $gvText }))
+}
+
+# A group value keeps what PowerShell added to it: a note property on a string.
+Reset-Harness
+$gn = @{ Given = $false; Tag = 'not seen' }
+$null = Invoke-PkProcessDispatch -MaxConcurrent 1 `
+    -GroupProvider { if ($gn.Given) { return $null }; $gn.Given = $true; return ('a' | Add-Member -NotePropertyName Tag -NotePropertyValue 'pk-tag' -PassThru) }.GetNewClosure() `
+    -JobBuilder { param($g) $gn.Tag = [string]$g.Tag; return @() }.GetNewClosure() `
+    -JobFinalize { param($job, $pending) }
+Test-Assert ($gn.Tag -eq 'pk-tag') ("a group value keeps a note property PowerShell added to it (Tag: " + $gn.Tag + ")")
 
 # -NextJobProvider: only the last value decides. Two hashtables run the
 # second, with a warning about the first; a hashtable let out before

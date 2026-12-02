@@ -1184,7 +1184,8 @@ function Invoke-PkCallback {
     # only the callback, like `return`. A labeled `break outer` still reaches
     # the caller's loop. Inlined where a callback runs per job or per result
     # (on 5.1 this call more than doubled the dispatcher's own time per job),
-    # and in Invoke-PkMessageHandler.
+    # in Invoke-PkMessageHandler, and for -GroupProvider in
+    # Invoke-PkProcessDispatchCore, which counts the values it outputs.
     # pk-prefixed: in a worker, a callback without .GetNewClosure() sees this frame.
     param(
         [Parameter(Mandatory)][scriptblock]$PkCallback,
@@ -2347,8 +2348,9 @@ function Invoke-PkProcessDispatch {
     # .PARAMETER GroupProvider
     # { } returning the next group, or $null when there are no more, and
     # outputting nothing else. Return a list as one group with a comma:
-    # return ,@('a', 'b'). Output ending in $null is taken as the end, with a
-    # warning, so a list group can't end in $null.
+    # return ,@('a', 'b'). Several values output in one call are taken
+    # together as one group, with a warning. Output ending in $null is taken
+    # as the end, with a warning, so a list group can't end in $null.
     # .PARAMETER JobBuilder
     # { param($group) } returning the group's job hashtable(s), or @() for none.
     # .PARAMETER JobStarter
@@ -2683,6 +2685,9 @@ function Invoke-PkProcessDispatchCore {
     # Invoke-PkCallback's -PkContext: callbacks that used continue/break are
     # warned about once each, under this prefix.
     $pkCallbackContext = @{ Prefix = 'ProcessDispatch: '; Warned = @{} }
+    # -GroupProvider outputting several values in one call is warned about
+    # once per run.
+    $pkProviderWarned = $false
     # Teardown is in a finally, guarded by this flag: when PowerShell stops
     # the script (Ctrl+C outside Invoke-PkRun, the runspace engine
     # force-stopping a worker), catch blocks are skipped.
@@ -2703,7 +2708,27 @@ function Invoke-PkProcessDispatchCore {
         }
 
         while ((-not $pkProviderExhausted) -and $pkActiveGroupCount -lt $pkMaxQueueAhead -and (-not $pkCancelToken.IsCancellationRequested)) {
-            $pkGroupInfo = Invoke-PkCallback -PkCallback $pkGroupProvider -PkName '-GroupProvider' -PkContext $pkCallbackContext
+            # Invoke-PkCallback inlined, to count the values the provider
+            # output. Collected by plain assignment, `return ,@('a', 'b')` (one
+            # value, a list) and two values output separately are the same
+            # array, and only the second is a mistake. @() keeps one value per
+            # element, each as it was output (a ForEach-Object or a .NET
+            # collection's Add() would change a value's PSObject wrapper).
+            $pkCbDone = $false
+            $pkProvided = @(do { & $pkGroupProvider; $pkCbDone = $true } while ($false))
+            if (-not $pkCbDone) { Write-PkCallbackLoopWarning -PkName '-GroupProvider' -PkContext $pkCallbackContext }
+            # The group is what assignment gives: one value as itself, several
+            # as one array (unchanged; it only gets a warning now).
+            $pkGroupInfo = $null
+            if ($pkProvided.Count -eq 1) { $pkGroupInfo = $pkProvided[0] }
+            elseif ($pkProvided.Count -gt 1) {
+                $pkGroupInfo = $pkProvided
+                # Output ending in $null has its own warning, below.
+                if (-not $pkProviderWarned -and $null -ne $pkProvided[-1]) {
+                    $pkProviderWarned = $true
+                    Write-PkMessage ("ProcessDispatch: -GroupProvider output " + $pkProvided.Count + " values in one call, taken together as one group. Output one value per call: `$null = ... discards a value you don't want (an ArrayList.Add index), and return ,`$list returns a list as one group. Shown once per run.") -Level Warn
+                }
+            }
             # A value the provider leaks before `return $null` (an ArrayList.Add
             # index) arrives as @(<index>, $null). Taken as one more group, the
             # dispatcher would ask again forever, so output ending in $null is
