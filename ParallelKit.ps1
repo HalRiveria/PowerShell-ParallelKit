@@ -2,7 +2,7 @@
 # graceful Ctrl+C/window-close handling for Windows PowerShell 5.1 and
 # PowerShell 7.
 #
-# Version 3.5 - https://github.com/HalRiveria/PowerShell-ParallelKit
+# Version 4.0 - https://github.com/HalRiveria/PowerShell-ParallelKit
 # (Initialize-ParallelKit reports the version too: change both together. The
 # module's manifest takes it from here.)
 # Copyright (c) 2026 HalRiveria. MIT License: keep this notice with any copy;
@@ -1253,7 +1253,7 @@ function Initialize-ParallelKit {
     $jobOk     = Initialize-PkChildProcessJob
     # The header's Version line: the version PR changes both, and the harness
     # checks they match.
-    $version = [version]'3.5'
+    $version = [version]'4.0'
     return [pscustomobject][ordered]@{ AbortHandler = $handlerOk; ChildProcessJob = $jobOk; Version = $version; StartMode = [PkChildProcessJob]::StartMode }
 }
 
