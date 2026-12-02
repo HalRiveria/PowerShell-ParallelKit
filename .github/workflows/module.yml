@@ -44,11 +44,23 @@ jobs:
 
       - name: Run the harness on the module
         shell: powershell
+        env:
+          PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
         run: |
           $harness = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\ParallelKit.Harness.ps1', '-AsModule')
           if ($env:SECTIONS) { $harness += @('-Section', $env:SECTIONS) }
           & powershell.exe @harness
           exit $LASTEXITCODE
+
+      # As in tests.yml: the dumps of section AH cases that hung, if any.
+      - name: Upload the dumps of cases that hung
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: module-dumps-5.1
+          path: ${{ runner.temp }}\pk-harness-dumps
+          if-no-files-found: ignore
+          retention-days: 7
 
   # PowerShell 7. Keep in step with test.
   test-pwsh:
@@ -62,11 +74,22 @@ jobs:
 
       - name: Run the harness on the module under pwsh
         shell: pwsh
+        env:
+          PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
         run: |
           $harness = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\ParallelKit.Harness.ps1', '-AsModule')
           if ($env:SECTIONS) { $harness += @('-Section', $env:SECTIONS) }
           & pwsh @harness
           exit $LASTEXITCODE
+
+      - name: Upload the dumps of cases that hung
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: module-dumps-pwsh
+          path: ${{ runner.temp }}\pk-harness-dumps
+          if-no-files-found: ignore
+          retention-days: 7
 
   package:
     name: Module package
