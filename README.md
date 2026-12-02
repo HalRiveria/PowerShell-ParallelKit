@@ -135,7 +135,7 @@ if ($pk.StartMode -eq 'NoJob') {
 
 If you downloaded the file, Windows marks it as coming from the internet and your execution policy may refuse to load it. Run `Unblock-File .\ParallelKit.ps1` once to clear that.
 
-If your machines only run signed scripts (the `AllSigned` execution policy), the file has to be signed with a certificate they trust. The release copy isn't signed.
+If your machines only run signed scripts (the `AllSigned` execution policy), the file has to be signed with a certificate they trust. The release copy isn't signed, and neither is the module.
 
 <details>
 <summary>What Initialize-ParallelKit returns</summary>
