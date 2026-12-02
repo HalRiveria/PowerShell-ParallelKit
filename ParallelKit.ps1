@@ -3396,6 +3396,13 @@ function Invoke-PkProcessBatch {
             Write-PkMessage ("Invoke-PkProcessBatch: " + $pkFailure.More + " more " + $pkCommandWord + " couldn't start '" + $pkFailure.FilePath + "' (" + $pkFailure.Cause + ").") -Level Error
         }
     }
+    # An abort already in force stops the dispatcher before it asks for the
+    # batch's one group, so no command reached it: each was kept from starting.
+    if (-not $pkState.Given) {
+        foreach ($pkC in $pkCommands) {
+            if ($null -ne $pkC) { $pkResults.Add((& $pkNewBatchResult -Command $pkC -Aborted)) }
+        }
+    }
 
     return [pscustomobject][ordered]@{ Results = $pkResults; Aborted = $pkDispatch.Aborted; ForceKilledCount = $pkDispatch.ForceKilledCount }
 }
