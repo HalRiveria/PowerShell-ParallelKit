@@ -1184,7 +1184,8 @@ function Invoke-PkCallback {
     # only the callback, like `return`. A labeled `break outer` still reaches
     # the caller's loop. Inlined where a callback runs per job or per result
     # (on 5.1 this call more than doubled the dispatcher's own time per job),
-    # and in Invoke-PkMessageHandler.
+    # in Invoke-PkMessageHandler, and for -GroupProvider in
+    # Invoke-PkProcessDispatchCore, which counts the values it outputs.
     # pk-prefixed: in a worker, a callback without .GetNewClosure() sees this frame.
     param(
         [Parameter(Mandatory)][scriptblock]$PkCallback,
@@ -2707,22 +2708,23 @@ function Invoke-PkProcessDispatchCore {
         }
 
         while ((-not $pkProviderExhausted) -and $pkActiveGroupCount -lt $pkMaxQueueAhead -and (-not $pkCancelToken.IsCancellationRequested)) {
-            # Invoke-PkCallback inlined, to count the values as they come down
-            # the pipeline. Collected by assignment, as Invoke-PkCallback does,
-            # `return ,@('a', 'b')` (one value, a list) and two values output
-            # separately are the same array, and only the second is a mistake.
-            $pkProvided = [System.Collections.Generic.List[object]]::new()
+            # Invoke-PkCallback inlined, to count the values the provider
+            # output. Collected by plain assignment, `return ,@('a', 'b')` (one
+            # value, a list) and two values output separately are the same
+            # array, and only the second is a mistake. @() keeps one value per
+            # element, each as it was output (a ForEach-Object or a .NET
+            # collection's Add() would change a value's PSObject wrapper).
             $pkCbDone = $false
-            do { & $pkGroupProvider | ForEach-Object { $pkProvided.Add($_) }; $pkCbDone = $true } while ($false)
+            $pkProvided = @(do { & $pkGroupProvider; $pkCbDone = $true } while ($false))
             if (-not $pkCbDone) { Write-PkCallbackLoopWarning -PkName '-GroupProvider' -PkContext $pkCallbackContext }
-            # What assignment would give: one value as itself, several as one
-            # array, which is the group (unchanged; it only gets a warning).
+            # The group is what assignment gives: one value as itself, several
+            # as one array (unchanged; it only gets a warning now).
             $pkGroupInfo = $null
             if ($pkProvided.Count -eq 1) { $pkGroupInfo = $pkProvided[0] }
             elseif ($pkProvided.Count -gt 1) {
-                $pkGroupInfo = $pkProvided.ToArray()
+                $pkGroupInfo = $pkProvided
                 # Output ending in $null has its own warning, below.
-                if (-not $pkProviderWarned -and $null -ne $pkGroupInfo[-1]) {
+                if (-not $pkProviderWarned -and $null -ne $pkProvided[-1]) {
                     $pkProviderWarned = $true
                     Write-PkMessage ("ProcessDispatch: -GroupProvider output " + $pkProvided.Count + " values in one call, taken together as one group. Output one value per call: `$null = ... discards a value you don't want (an ArrayList.Add index), and return ,`$list returns a list as one group. Shown once per run.") -Level Warn
                 }

@@ -3989,6 +3989,9 @@ function Get-HarnessUnguardedCallbacks {
         $flagPattern = [regex]::Escape($flag) + '(?![\w:])'
         $statement = $loop
         if ($loop.Parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $statement = $loop.Parent }
+        # `$x = @(do { ... } while ($false))`, which counts the values the
+        # callback output (-GroupProvider's call).
+        elseif ($loop.Parent.Parent -is [System.Management.Automation.Language.ArrayExpressionAst] -and $loop.Parent.Statements.Count -eq 1 -and $loop.Parent.Parent.Parent.Parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $statement = $loop.Parent.Parent.Parent.Parent }
         $siblings = $statement.Parent.Statements
         $index = $siblings.IndexOf($statement)
         # The last statement before the call that mentions the flag resets it.
@@ -4448,6 +4451,15 @@ foreach ($gvName in $gvCases.Keys) {
     else { $gvOk = $gvOk -and $gvWarnings.Count -eq 1 -and $gvText -like ('*-GroupProvider output ' + $gvCase.Count + ' values*') -and $gvText -like '*$null = ...*' -and $gvText -like '*return ,$list*' }
     Test-Assert $gvOk ("-GroupProvider giving " + $gvName + ": groups " + ($gvSeen -join '|') + ", " + $gvWarnings.Count + " warning(s)" + $(if ($gvText) { ': ' + $gvText }))
 }
+
+# A group value keeps what PowerShell added to it: a note property on a string.
+Reset-Harness
+$gn = @{ Given = $false; Tag = 'not seen' }
+$null = Invoke-PkProcessDispatch -MaxConcurrent 1 `
+    -GroupProvider { if ($gn.Given) { return $null }; $gn.Given = $true; return ('a' | Add-Member -NotePropertyName Tag -NotePropertyValue 'pk-tag' -PassThru) }.GetNewClosure() `
+    -JobBuilder { param($g) $gn.Tag = [string]$g.Tag; return @() }.GetNewClosure() `
+    -JobFinalize { param($job, $pending) }
+Test-Assert ($gn.Tag -eq 'pk-tag') ("a group value keeps a note property PowerShell added to it (Tag: " + $gn.Tag + ")")
 
 # -NextJobProvider: only the last value decides. Two hashtables run the
 # second, with a warning about the first; a hashtable let out before
