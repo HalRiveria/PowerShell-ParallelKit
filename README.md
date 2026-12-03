@@ -683,7 +683,7 @@ Other pieces: `Request-PkAbort` triggers the same abort from code. `Test-PkAbort
 - If a program can't be started inside the Job Object (`Initialize-ParallelKit`'s `StartMode` isn't `CreatedInJob`, or the one-time warning says so), then on Windows PowerShell with a UTF-8 console its stdin isn't quite empty: .NET Framework puts a byte-order mark in it.
 - A program's output is collected in memory and handed over when it exits; there's no live line-by-line output. A program that prints gigabytes will use that much memory, unless `-MaxOutputChars` caps what's kept. A batch keeps every result, output included, until it returns, which adds up over thousands of chatty programs. If you only need the output in `-OnComplete`, drop it there with `$result.Stdout = $null; $result.Stderr = $null` and it's freed as the batch goes.
 - A program can't start a child outside the kit's Job Object. One that tries (`CREATE_BREAKAWAY_FROM_JOB`) gets "access denied" from Windows, which can look like a bug in the program. The kit doesn't allow it on purpose, since that child would escape the cleanup.
-- A program whose path is longer than 260 characters can't be started. Windows refuses it, even with long paths enabled and in the `\\?\` form, and so does PowerShell's own `& $exe`; the start fails with "The system cannot find the file specified".
+- A program whose path is longer than 260 characters can't be started, even with long paths enabled and in the `\\?\` form: Windows refuses it, and the start fails with "The filename or extension is too long" (or, for a plain path on PowerShell 7, "The system cannot find the file specified").
 - Child-process cleanup has the gaps listed under [Process-tree cleanup limitations](#process-tree-cleanup-limitations).
 
 ## Testing
