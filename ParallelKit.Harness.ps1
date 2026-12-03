@@ -4858,6 +4858,47 @@ foreach ($rsPath in 'CreatedInJob', 'Process.Start', 'batch') {
     }
 }
 
+# The same once the program has exited before the rollback: what it left
+# running is still ended, through its tree job (a kill of the program itself
+# passes over one that has exited). TestFailRunDelayMs holds the failing Run
+# until cmd.exe, which only starts the ping, is gone.
+foreach ($rxPath in 'CreatedInJob', 'Process.Start') {
+    $rsW++
+    $rxArgs = '/d /c start "" /b ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
+    $rxError = $null
+    [PkChildProcessJob]::TestUseProcessStart = ($rxPath -eq 'Process.Start')
+    [PkStreamReadTask]::TestFailRunAfter = 1
+    [PkStreamReadTask]::TestFailRunDelayMs = 2000
+    try { $null = Start-PkProcess -FilePath $cmdExe -Arguments $rxArgs } catch { $rxError = [string]$_ } finally { [PkStreamReadTask]::TestFailRunAfter = -1; [PkStreamReadTask]::TestFailRunDelayMs = 0; [PkChildProcessJob]::TestUseProcessStart = $false }
+    $rxWait = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        $rxLeft = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { [string]$_.CommandLine -like ('*-w ' + $rsW + ' 127.0.0.1*') })
+        if ($rxLeft.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($rxWait.ElapsedMilliseconds -lt 5000)
+    foreach ($l in $rxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+    Test-Assert ($rxError -like '*could not start*' -and $rxLeft.Count -eq 0) ("a program that has exited when its reader fails still has what it started ended, " + $rxPath + " (" + $rxLeft.Count + " left running, error: " + $rxError + ")")
+}
+
+# And the dispatcher's own cleanup when a -JobStarter throws after starting a
+# program that has since exited.
+$rsW++
+$dxArgs = '/d /c start "" /b ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
+$dxFeed = @{ Given = $false }
+$dx = Invoke-PkProcessDispatch -MaxConcurrent 1 -AbortTimeoutSeconds 5 `
+    -GroupProvider { if ($dxFeed.Given) { return $null }; $dxFeed.Given = $true; return 'g' }.GetNewClosure() `
+    -JobBuilder { param($g) return @(@{ FilePath = $cmdExe; Arguments = $dxArgs }) }.GetNewClosure() `
+    -JobStarter { param($job) $s = Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments']; $job['Proc'] = $s['Proc']; $null = Wait-PkProcess -Process $s['Proc'] -TimeoutMs 10000; throw "the starter failed after starting its program" }.GetNewClosure() `
+    -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job }
+$dxWait = [System.Diagnostics.Stopwatch]::StartNew()
+do {
+    $dxLeft = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { [string]$_.CommandLine -like ('*-w ' + $rsW + ' 127.0.0.1*') })
+    if ($dxLeft.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 100
+} while ($dxWait.ElapsedMilliseconds -lt 5000)
+foreach ($l in $dxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+Test-Assert ($dx.JobStarterFailedCount -eq 1 -and $dxLeft.Count -eq 0) ("dispatch: a -JobStarter that throws after its program exited still has what the program started ended (" + $dxLeft.Count + " left running, " + $dx.JobStarterFailedCount + " start failure(s))")
+
 # Initialize-ParallelKit reports the kit's version and how it starts programs.
 $ipHeader = [regex]::Match([System.IO.File]::ReadAllText($kitSource), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
 $ipError = $null; $ip = $null; $ipAdded = $null

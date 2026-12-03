@@ -162,13 +162,20 @@ public sealed class PkStreamReadTask : Task<string>
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
     // Harness only: n >= 0 makes the Run after the next n throw, as one whose
-    // thread can't be created would; -1, the default, is off.
+    // thread can't be created would; -1, the default, is off. With
+    // TestFailRunDelayMs above 0, that Run waits that long before throwing, so
+    // a program that ends at once has exited by then.
     public static int TestFailRunAfter = -1;
+    public static int TestFailRunDelayMs = 0;
 
     // maxChars: 0 for no cap.
     public static PkStreamReadTask Run(TextReader reader, int maxChars)
     {
-        if (TestFailRunAfter >= 0 && Interlocked.Decrement(ref TestFailRunAfter) < 0) { throw new InvalidOperationException("Harness: a reader thread that can't start (TestFailRunAfter)."); }
+        if (TestFailRunAfter >= 0 && Interlocked.Decrement(ref TestFailRunAfter) < 0)
+        {
+            if (TestFailRunDelayMs > 0) { Thread.Sleep(TestFailRunDelayMs); }
+            throw new InvalidOperationException("Harness: a reader thread that can't start (TestFailRunAfter).");
+        }
         PkStreamReadTask task = new PkStreamReadTask(new Buffer(reader, maxChars));
         task.Start(TaskScheduler.Default);
         return task;
