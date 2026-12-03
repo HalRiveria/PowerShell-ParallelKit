@@ -65,6 +65,8 @@ $script:noSkip = ($env:PK_HARNESS_NO_SKIP -eq '1')
 
 function Test-Assert {
     param([bool]$Condition, [string]$Message)
+    # For the watchdog (below): this run is still making progress.
+    if ($script:beatPath) { [System.IO.File]::WriteAllText($script:beatPath, $Message) }
     if ($Condition) {
         $script:passCount++
         Write-Host ("  [PASS] " + $Message) -ForegroundColor Green
@@ -76,6 +78,7 @@ function Test-Assert {
 
 function Test-Skip {
     param([string]$Message)
+    if ($script:beatPath) { [System.IO.File]::WriteAllText($script:beatPath, $Message) }
     if ($script:noSkip) {
         $script:failCount++
         Write-Host ("  [FAIL] " + $Message + " (skipping isn't allowed: PK_HARNESS_NO_SKIP=1)") -ForegroundColor Red
@@ -128,6 +131,82 @@ $cmdExe  = Join-Path $env:SystemRoot "System32\cmd.exe"
 # for the tests that need a fresh process of the same version.
 $selfExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $pingExe = Join-Path $env:SystemRoot "System32\ping.exe"
+
+function Write-HarnessDump {
+    # A full-memory minidump of a process that hung, for a debugger: WinDbg
+    # with SOS for powershell.exe, dotnet-dump for pwsh. Returns '' or why it
+    # wasn't written.
+    param([System.Diagnostics.Process]$Process, [string]$Path)
+    try {
+        if (-not ('PkHarnessDump' -as [type])) {
+            Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PkHarnessDump { [DllImport("dbghelp.dll", SetLastError = true)] public static extern bool MiniDumpWriteDump(IntPtr hProcess, uint processId, IntPtr hFile, uint dumpType, IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam); }'
+        }
+        $null = [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Path))
+        $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            # Full memory, handles, unloaded modules, memory and thread info.
+            $ok = [PkHarnessDump]::MiniDumpWriteDump($Process.Handle, [uint32]$Process.Id, $fs.SafeFileHandle.DangerousGetHandle(), [uint32]0x1826, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+            $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        } finally { $fs.Dispose() }
+        if (-not $ok) { [System.IO.File]::Delete($Path); return ("MiniDumpWriteDump failed: 0x" + $code.ToString('X8')) }
+        return ''
+    } catch { return ("no dump: " + $_.Exception.Message) }
+}
+
+# Where a dump goes: a case in AH that hangs, or the harness itself (below).
+# CI uploads this folder when the harness fails.
+$harnessDumpDir = if ($env:PK_HARNESS_DUMP_DIR) { $env:PK_HARNESS_DUMP_DIR } else { Join-Path $env:TEMP 'pk-harness-dumps' }
+
+# A hang in the harness's own process would only end at CI's time limit,
+# with nothing to show for it: the cases in AH have a time limit and a dump
+# of their own, the rest doesn't. With PK_HARNESS_WATCHDOG_MINUTES set (CI
+# sets it), a watchdog process waits on this one, and when no assertion has
+# come for that long it dumps it into the dump folder, lists the programs it
+# had running, and kills it and its tree by PID. The longest gap between
+# assertions on CI is about 20 s. The watchdog shares this console, so what
+# it says is in the log.
+$script:beatPath = $null
+$watchdogMinutes = 0.0
+if ($env:PK_HARNESS_WATCHDOG_MINUTES) {
+    if (-not [double]::TryParse($env:PK_HARNESS_WATCHDOG_MINUTES, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$watchdogMinutes) -or $watchdogMinutes -le 0) {
+        Write-Host ("PK_HARNESS_WATCHDOG_MINUTES must be a number of minutes above 0, such as 2 or 0.5 (got '" + $env:PK_HARNESS_WATCHDOG_MINUTES + "'). Leave it unset for no watchdog.") -ForegroundColor Red
+        exit 1
+    }
+    $script:beatPath = Join-Path $env:TEMP ('pk-harness-beat-' + $PID + '.txt')
+    [System.IO.File]::WriteAllText($script:beatPath, '(none yet: the harness had just started)')
+    $watchdogBody = @'
+$harness = [System.Diagnostics.Process]::GetProcessById(PK_PID)
+$beat = 'PK_BEAT'
+$limit = [TimeSpan]::FromMinutes(PK_MINUTES)
+function Write-WatchdogLine([string]$Text) { [Console]::Out.WriteLine('  ' + $Text); [Console]::Out.Flush() }
+while (-not $harness.WaitForExit(5000)) {
+    # Gone once the harness is done; it may still be exiting.
+    if (-not [System.IO.File]::Exists($beat)) { continue }
+    if (([DateTime]::UtcNow - [System.IO.File]::GetLastWriteTimeUtc($beat)) -lt $limit) { continue }
+    $dump = Join-Path 'PK_DUMPDIR' ('harness-' + $harness.Id + '.dmp')
+    Write-WatchdogLine ('[FAIL] watchdog: no assertion for PK_MINUTES minute(s), so the harness is taken to have hung. The last one: ' + [System.IO.File]::ReadAllText($beat))
+    Write-WatchdogLine ('watchdog: dumping the harness (PID ' + $harness.Id + ') to ' + $dump)
+    $dumpError = Write-HarnessDump -Process $harness -Path $dump
+    if ($dumpError) { Write-WatchdogLine ('watchdog: ' + $dumpError) }
+    try {
+        foreach ($c in @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $harness.Id) -OperationTimeoutSec 30 -ErrorAction Stop)) {
+            if ($c.ProcessId -ne $PID) { Write-WatchdogLine ('watchdog: it had running ' + $c.Name + ' (PID ' + $c.ProcessId + '): ' + $c.CommandLine) }
+        }
+    } catch { Write-WatchdogLine ("watchdog: its programs couldn't be listed: " + $_.Exception.Message) }
+    Write-WatchdogLine 'watchdog: killing the harness and its tree'
+    $null = & taskkill.exe /PID $harness.Id /T /F 2>&1
+    if ([System.IO.File]::Exists($beat)) { [System.IO.File]::Delete($beat) }
+    exit 1
+}
+if ([System.IO.File]::Exists($beat)) { [System.IO.File]::Delete($beat) }
+'@
+    $watchdogBody = $watchdogBody.Replace('PK_PID', [string]$PID).Replace('PK_BEAT', $script:beatPath.Replace("'", "''")).Replace('PK_MINUTES', $watchdogMinutes.ToString([System.Globalization.CultureInfo]::InvariantCulture)).Replace('PK_DUMPDIR', $harnessDumpDir.Replace("'", "''"))
+    $watchdogScript = "function Write-HarnessDump {" + ${function:Write-HarnessDump}.ToString() + "}`n" + $watchdogBody
+    # The same console, no window: what it says lands in this run's output.
+    $watchdogInfo = [System.Diagnostics.ProcessStartInfo]::new($selfExe, ('-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($watchdogScript))))
+    $watchdogInfo.UseShellExecute = $false
+    $null = [System.Diagnostics.Process]::Start($watchdogInfo)
+}
 
 # A user function the workers share.
 function Get-HarnessDouble {
@@ -3604,7 +3683,7 @@ function Invoke-HarnessCaseProcess {
         # with errors stopping it, and a hung case must not outlive it.
         try {
             try {
-                $r.Children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $p.Id) | ForEach-Object { @{ Name = [string]$_.Name; Pid = [int]$_.ProcessId } })
+                $r.Children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = " + $p.Id) -OperationTimeoutSec 30 | ForEach-Object { @{ Name = [string]$_.Name; Pid = [int]$_.ProcessId } })
             } catch { $r.Children = @(@{ Name = ("(not listed: " + $_.Exception.Message + ")"); Pid = 0 }) }
             if ($DumpPath) { $r.DumpError = Write-HarnessDump -Process $p -Path $DumpPath; if (-not $r.DumpError) { $r.Dump = $DumpPath } }
         } finally {
@@ -3618,29 +3697,8 @@ function Invoke-HarnessCaseProcess {
     $p.Dispose()
     return $r
 }
-function Write-HarnessDump {
-    # A full-memory minidump of a process that hung, for a debugger: WinDbg
-    # with SOS for powershell.exe, dotnet-dump for pwsh. Returns '' or why it
-    # wasn't written.
-    param([System.Diagnostics.Process]$Process, [string]$Path)
-    try {
-        if (-not ('PkHarnessDump' -as [type])) {
-            Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PkHarnessDump { [DllImport("dbghelp.dll", SetLastError = true)] public static extern bool MiniDumpWriteDump(IntPtr hProcess, uint processId, IntPtr hFile, uint dumpType, IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam); }'
-        }
-        $null = [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Path))
-        $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        try {
-            # Full memory, handles, unloaded modules, memory and thread info.
-            $ok = [PkHarnessDump]::MiniDumpWriteDump($Process.Handle, [uint32]$Process.Id, $fs.SafeFileHandle.DangerousGetHandle(), [uint32]0x1826, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
-            $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        } finally { $fs.Dispose() }
-        if (-not $ok) { [System.IO.File]::Delete($Path); return ("MiniDumpWriteDump failed: 0x" + $code.ToString('X8')) }
-        return ''
-    } catch { return ("no dump: " + $_.Exception.Message) }
-}
-# Where a case that hangs leaves its dump. CI uploads this folder when the
-# harness fails.
-$kwDumpDir = if ($env:PK_HARNESS_DUMP_DIR) { $env:PK_HARNESS_DUMP_DIR } else { Join-Path $env:TEMP 'pk-harness-dumps' }
+# Where a case that hangs leaves its dump.
+$kwDumpDir = $harnessDumpDir
 $kwWork = Join-Path $env:TEMP ("pk-harness-ah-" + $PID)
 $null = [System.IO.Directory]::CreateDirectory($kwWork)
 
@@ -3653,7 +3711,7 @@ $kwHang = Invoke-HarnessCaseProcess -FilePath $selfExe -Arguments ('-NoProfile -
 $kwHangSecs = [math]::Round($kwSw.Elapsed.TotalSeconds, 1)
 $kwHangPing = @($kwHang.Children | Where-Object { $_.Name -eq 'PING.EXE' })
 $kwHangLeft = @($kwHangPing | Where-Object { $null -ne (Get-Process -Id $_.Pid -ErrorAction SilentlyContinue) })
-Test-Assert ($kwHang.TimedOut -and $kwHang.Gone -and $kwSw.Elapsed.TotalSeconds -lt 20 -and $kwHang.Stdout -like 'started *') ("a case that can't be stopped is cut off at its time limit, with its output so far (" + $kwHangSecs + " s, gone: " + $kwHang.Gone + ", output: " + $kwHang.Stdout.Trim() + ")")
+Test-Assert ($kwHang.TimedOut -and $kwHang.Gone -and $kwSw.Elapsed.TotalSeconds -lt 20 -and $kwHang.Stdout -like 'started *') ("a case that can't be stopped is cut off at its time limit, with its output so far (" + $kwHangSecs + " s, gone: " + $kwHang.Gone + ", output: " + $kwHang.Stdout.Trim() + $(if (-not $kwHang.TimedOut) { "; it ended by itself, exit code 0x" + ([int]$kwHang.ExitCode).ToString('X8') + ", stderr: " + $kwHang.Stderr.Trim() }) + ")")
 Test-Assert ($kwHangPing.Count -eq 1 -and $kwHangLeft.Count -eq 0) ("its child processes are listed, and killed with it (ping listed " + $kwHangPing.Count + "x, left running " + $kwHangLeft.Count + ")")
 # The dump, on ping.exe as the program that runs too long: a full dump of a
 # PowerShell is hundreds of MB, one of ping a few.
@@ -6651,6 +6709,9 @@ if ($null -ne $moduleDir) {
     $env:PSModulePath = $savedModulePath
     Remove-Item -LiteralPath $moduleDir -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Tells the watchdog the run is over.
+if ($script:beatPath) { Remove-Item -LiteralPath $script:beatPath -ErrorAction SilentlyContinue }
 
 Write-Host "==============================================="
 $skipText = ""
