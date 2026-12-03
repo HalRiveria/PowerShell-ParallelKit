@@ -5040,6 +5040,43 @@ do {
 foreach ($l in $dxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
 Test-Assert ($dx.JobStarterFailedCount -eq 1 -and $dxLeft.Count -eq 0) ("dispatch: a -JobStarter that throws after its program exited still has what the program started ended (" + $dxLeft.Count + " left running, " + $dx.JobStarterFailedCount + " start failure(s))")
 
+# When that can't be done, the start's failure says so, rather than that the
+# program was stopped: Windows won't end the program's tree job
+# (TestFailTerminate), or it has none (TestNoTreeJob). The tagged ping is
+# left running then, and killed here by its tag.
+function Get-HarnessRollbackLeft([int]$Tag) {
+    # The tagged pings still running after a moment.
+    Start-Sleep -Milliseconds 1000
+    return ,@(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { [string]$_.CommandLine -like ('*-w ' + $Tag + ' 127.0.0.1*') })
+}
+foreach ($rxCase in @(@{ Hook = 'TestFailTerminate'; Says = "*Windows wouldn't end its own Job Object, so what it started may still be running*" }, @{ Hook = 'TestNoTreeJob'; Says = '*has no Job Object of its own, so what it started may still be running*' })) {
+    $rsW++
+    $rxError = $null
+    [PkChildProcessJob]::($rxCase.Hook) = $true
+    [PkStreamReadTask]::TestFailRunAfter = 1
+    [PkStreamReadTask]::TestFailRunDelayMs = 2000
+    try { $null = Start-PkProcess -FilePath $cmdExe -Arguments ('/d /c start "" /b ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul') } catch { $rxError = [string]$_ } finally { [PkStreamReadTask]::TestFailRunAfter = -1; [PkStreamReadTask]::TestFailRunDelayMs = 0; [PkChildProcessJob]::($rxCase.Hook) = $false }
+    $rxLeft = Get-HarnessRollbackLeft $rsW
+    foreach ($l in $rxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+    Test-Assert ($rxError -like '*could not start*' -and $rxError -like $rxCase.Says -and $rxError -notlike '*so it was stopped*' -and $rxLeft.Count -eq 1) ("a failed start whose leftovers can't be ended says so (" + $rxCase.Hook + ": " + $rxLeft.Count + " left running, error: " + $rxError + ")")
+}
+Reset-Harness
+$rsW++
+$dxArgs = '/d /c start "" /b ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
+$dxFeed = @{ Given = $false }
+[PkChildProcessJob]::TestFailTerminate = $true
+try {
+    $dx = Invoke-PkProcessDispatch -MaxConcurrent 1 -AbortTimeoutSeconds 5 `
+        -GroupProvider { if ($dxFeed.Given) { return $null }; $dxFeed.Given = $true; return 'g' }.GetNewClosure() `
+        -JobBuilder { param($g) return @(@{ FilePath = $cmdExe; Arguments = $dxArgs }) }.GetNewClosure() `
+        -JobStarter { param($job) $s = Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments']; $job['Proc'] = $s['Proc']; $null = Wait-PkProcess -Process $s['Proc'] -TimeoutMs 10000; throw "the starter failed after starting its program" }.GetNewClosure() `
+        -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job }
+} finally { [PkChildProcessJob]::TestFailTerminate = $false }
+$dxLeft = Get-HarnessRollbackLeft $rsW
+foreach ($l in $dxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+$dxSaid = @($script:messages | Where-Object { $_.Level -eq 'Error' } | ForEach-Object { $_.Message }) -join ' | '
+Test-Assert ($dx.JobStarterFailedCount -eq 1 -and $dxSaid -like "*the starter failed after starting its program. Its program (process *) has ended, but Windows wouldn't end its own Job Object*" -and $dxLeft.Count -eq 1) ("dispatch: and so does a -JobStarter's (" + $dxLeft.Count + " left running, error: " + $dxSaid + ")")
+
 # Initialize-ParallelKit reports the kit's version and how it starts programs.
 $ipHeader = [regex]::Match([System.IO.File]::ReadAllText($kitSource), '(?m)^# Version (\d+\.\d+(?:\.\d+)?)\b').Groups[1].Value
 $ipError = $null; $ip = $null; $ipAdded = $null
