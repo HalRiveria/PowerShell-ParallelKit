@@ -286,6 +286,8 @@ Each command is a hashtable with `FilePath`, `Arguments` and optionally `Working
 
 Only the list form gets this quoting. A string, including one built with `ConvertTo-PkArgumentString`, is passed as written.
 
+A NUL character in an argument, in a list or a string, is an error for any program, raised before it starts: Windows would end the command line there and drop the rest.
+
 </details>
 
 <details>
