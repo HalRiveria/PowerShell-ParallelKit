@@ -115,16 +115,18 @@ public static class PkSleepBlock
     public static bool Unblock() { return SetThreadExecutionState(0x80000000u) != 0; }
 }
 
-// Main-thread bookkeeping. Static on purpose: see the note at the top of this
-// file.
+// Main-thread bookkeeping. Static on purpose, not $script: variables: a
+// function called from a .GetNewClosure() block can see an empty $script:
+// scope.
 public static class PkState
 {
     public static bool AbortLatched = false;
     public static bool CloseAbort   = false;
     public static object MessageHandler = null;   // a PowerShell scriptblock, or null for the default
 
-    // Bump this, and the check after the type definitions, whenever any C#
-    // in this file changes: a session keeps the types it compiled first.
+    // A session keeps the types it compiled first. Bump this, and the check
+    // after the type definitions in ParallelKit.ps1, once in a release that
+    // changes any of the kit's C#.
     public const int TypesVersion = 16;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from

@@ -159,16 +159,18 @@ public static class PkSleepBlock
     public static bool Unblock() { return SetThreadExecutionState(0x80000000u) != 0; }
 }
 
-// Main-thread bookkeeping. Static on purpose: see the note at the top of this
-// file.
+// Main-thread bookkeeping. Static on purpose, not $script: variables: a
+// function called from a .GetNewClosure() block can see an empty $script:
+// scope.
 public static class PkState
 {
     public static bool AbortLatched = false;
     public static bool CloseAbort   = false;
     public static object MessageHandler = null;   // a PowerShell scriptblock, or null for the default
 
-    // Bump this, and the check after the type definitions, whenever any C#
-    // in this file changes: a session keeps the types it compiled first.
+    // A session keeps the types it compiled first. Bump this, and the check
+    // after the type definitions in ParallelKit.ps1, once in a release that
+    // changes any of the kit's C#.
     public const int TypesVersion = 16;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from
@@ -524,7 +526,7 @@ public static class PkChildProcessJob
     }
 
     // Kills every process in the program's tree job. False if it has none,
-    // or Windows refused: the caller then uses taskkill. The job stays open
+    // or Windows refused: Stop-PkProcessTree then uses taskkill. The job stays open
     // until ReleaseTree (Complete-PkProcess, or the kit's own kill paths) or
     // garbage collection, so a second KillTree, as -KillTreeOnExit makes
     // after a time-limit kill or a force-stop, ends an empty job and succeeds.
@@ -539,7 +541,7 @@ public static class PkChildProcessJob
             j.DangerousAddRef(ref added);
             ended = !TestFailTerminate && TerminateJobObject(j.DangerousGetHandle(), 1);
         }
-        catch (ObjectDisposedException) { return false; }   // released meanwhile: taskkill instead
+        catch (ObjectDisposedException) { return false; }   // released meanwhile: as if it had none
         finally { if (added) { j.DangerousRelease(); } }
         return ended;
     }
@@ -1902,10 +1904,7 @@ function Start-PkProcessCore {
         throw [System.Management.Automation.RuntimeException]::new("Start-PkProcess: could not start '" + $FilePath + "'" + $tried + ": " + $reason, $_.Exception)
     }
     # The output is read in chunks (PkStreamReadTask), so Complete-PkProcess
-    # can keep what arrived when a stream times out. The two hashtables below
-    # have the same four keys, and the dispatcher's default starter and the
-    # batch's starter copy those keys onto their jobs: a new key goes in all
-    # four places.
+    # can keep what arrived when a stream times out.
     if ($null -ne $started) {
         $proc = $started.Process
         $stdout = $started.Stdout
@@ -2204,9 +2203,9 @@ function Stop-PkFailedStartTree {
     # go of its tree job and process handle, and returns '' or a sentence
     # for the start's failure report on what may still be running.
     param([Parameter(Mandatory)][System.Diagnostics.Process]$Process)
-    $id = $null
+    # $null once disposed (a custom starter may have): no number then.
+    $id = $Process.Id
     $stopped = 'Exited'
-    try { $id = $Process.Id } catch { }   # disposed by a custom starter: the sentence then names no process
     try { $stopped = Stop-PkProgramTree -Process $Process -Leftovers } catch { }   # best effort: the failed start is what's reported
     try { [PkChildProcessJob]::ReleaseTree($Process) } catch { }   # its tree job's handle, now rather than at garbage collection
     try { $Process.Dispose() } catch { }   # the same, for the process handle
@@ -2531,12 +2530,11 @@ function Invoke-PkProcessWithTimeout {
         }
         return Complete-PkProcess -Job $job -StreamTimeoutMs $StreamTimeoutMs
     } finally {
-        # Still running here only when PowerShell is stopping the script
-        # (that skips catch blocks, not finally ones): kill it before the
-        # process object goes. Best effort, as above.
-        # The force-stop's steps: the program if it's running, with
-        # -KillTreeOnExit what it left if it exited before Complete-PkProcess,
-        # and its tree job's handle (a kill leaves it open).
+        # The force-stop's steps, before the process object goes: the program
+        # if it's still running (only when PowerShell is stopping the script,
+        # which skips catch blocks, not finally ones), what it left if it
+        # exited before Complete-PkProcess with -KillTreeOnExit, and its tree
+        # job's handle (a kill leaves it open).
         $stopJobs = [System.Collections.Generic.List[hashtable]]::new(); $stopJobs.Add($job)
         Stop-PkJobProcess -Jobs $stopJobs
         $job['Proc'].Dispose()
@@ -2634,8 +2632,8 @@ function Invoke-PkProcessDispatch {
     # When a job's program exits, kill whatever it started that's still running,
     # so nothing it left behind holds its output open. Only for a program Windows
     # gave a Job Object of its own, the normal case; for one without, it warns
-    # once per session. A job's own KillTreeOnExit
-    # key overrides it either way. The default -JobPollCompleted does it; with
+    # once per session. A job's own KillTreeOnExit key overrides it either
+    # way. The default -JobPollCompleted does it; with
     # your own, Complete-PkProcess does, so it needs -JobFinalize to call that.
     # .OUTPUTS
     # An object with GroupResults, Aborted, ForceKilledCount and
@@ -3414,8 +3412,8 @@ function Invoke-PkProcessBatch {
     # When a program exits, kill whatever it started that's still running, so
     # nothing it left behind holds its output open. Only for a program Windows
     # gave a Job Object of its own, the normal case; for one without, it warns
-    # once per session. A command's own
-    # KillTreeOnExit key overrides it either way.
+    # once per session. A command's own KillTreeOnExit key overrides it
+    # either way.
     # .OUTPUTS
     # An object with Results, Aborted and ForceKilledCount. Each result has Command,
     # ExitCode, Stdout, Stderr, StreamTimedOut, StreamError, StartError, Aborted,
@@ -3692,7 +3690,7 @@ function Receive-PkCompletedHandle {
             $pkCrash = $null
             try {
                 try { $pkWorkerOutput = $h.PS.EndInvoke($h.Handle) } catch { $pkCrash = $_ }
-                # Same as Invoke-PkRunspaceBatch' main loop: its errors, then the
+                # Same as Invoke-PkRunspaceBatch's main loop: its errors, then the
                 # crash, in the order they happened.
                 Add-PkJobError -PkOutcome $Outcome -PkJob $h['Job'] -PkErrors $h.PS.Streams.Error
                 if ($null -ne $pkCrash) {
@@ -4272,8 +4270,8 @@ function Get-PkCommandKind {
     # by path from elsewhere can't. Remembered for the session: on 5.1 each
     # lookup searches all of PSModulePath (51 ms with 154 modules on it), for
     # every Invoke-PkRunspaceBatch call. So a module installed mid-session is
-    # missed until a new window, but one put on PSModulePath, as the finding
-    # suggests, isn't: that's part of the key.
+    # missed until a new window, but one added to PSModulePath isn't: that's
+    # part of the key.
     $key = $env:PSModulePath + '|' + $Fn.ModuleName
     $found = $false
     if (-not [PkState]::ModuleFound.TryGetValue($key, [ref]$found)) {
