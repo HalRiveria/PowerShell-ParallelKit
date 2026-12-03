@@ -70,7 +70,8 @@ try {
     $SourcePath = (Get-Item -LiteralPath $SourcePath).FullName
     $OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 
-    # The .ps1 is ASCII, which 5.1 and 7 read alike without a BOM.
+    # The .ps1 must be ASCII: without a byte-order mark, 5.1 and 7 read other
+    # bytes differently.
     $bytes = [System.IO.File]::ReadAllBytes($SourcePath)
     for ($i = 0; $i -lt $bytes.Length; $i++) {
         if ($bytes[$i] -gt 127) { Stop-PkBuild ("byte " + $i + " isn't ASCII. 5.1 and 7 would read the file differently.") }
@@ -80,7 +81,8 @@ try {
     $lines = $source.TrimEnd("`n").Split("`n")
     $sourceAst = Get-PkBuildAst -Text $source -What 'the file'
 
-    # The three lines, in their places.
+    # Each wrapper line once: New-Module right after Remove-Module, and the
+    # closing line last.
     $removeAt = Get-PkBuildLineIndex -Lines $lines -Text $removeLine
     $openAt   = Get-PkBuildLineIndex -Lines $lines -Text $openLine
     $closeAt  = Get-PkBuildLineIndex -Lines $lines -Text $closeLine
@@ -131,11 +133,10 @@ try {
     if ($header.Count -ne 1 -or $inCode.Count -ne 1) { Stop-PkBuild ("expected one '# Version X.Y' line and one `$version = [version]'X.Y' line, found " + $header.Count + " and " + $inCode.Count + ".") }
     $version = $header[0].Groups[1].Value
     if ($version -cne $inCode[0].Groups[1].Value) { Stop-PkBuild ("the header says version " + $version + " and Initialize-ParallelKit " + $inCode[0].Groups[1].Value + ".") }
-    # Three parts in the manifest. The package gets three whatever the manifest
-    # says, Windows PowerShell's built-in PowerShellGet installs into a folder
-    # named after the package's version, and PowerShell doesn't find a module
-    # whose version folder isn't its manifest's version. The harness works the
-    # same version out for its module folder (Get-HarnessModuleVersion).
+    # Three parts in the manifest: the package always gets three, Windows
+    # PowerShell's PowerShellGet installs it in a folder named after that, and
+    # PowerShell only finds a module whose folder name matches its manifest's
+    # version. The harness works it out the same way (Get-HarnessModuleVersion).
     $moduleVersion = $version
     if ($moduleVersion -notmatch '^\d+\.\d+\.\d+$') { $moduleVersion += '.0' }
 

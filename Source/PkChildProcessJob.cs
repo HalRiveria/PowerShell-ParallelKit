@@ -32,8 +32,8 @@ public sealed class PkStreamReadTask : Task<string>
         private readonly object _gate = new object();
         public volatile bool ReaderClosed;
         // The cap's tail: the last chars read, a ring once full, grown with the
-        // output. _tailCap is 0 with no cap; it takes the slot the head turns
-        // away from half a pair.
+        // output. _tailCap is 0 with no cap; it grows by one when the head
+        // hands it the first half of a surrogate pair it can't keep.
         private readonly int _headCap;
         private int _tailCap;
         private bool _headFull;
@@ -146,8 +146,9 @@ public sealed class PkStreamReadTask : Task<string>
     private readonly Buffer _buffer;
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
-    // Harness only: n >= 0 makes the Run after the next n throw, as if its
-    // thread couldn't be made (-1: off), after TestFailRunDelayMs if set.
+    // Harness only: n >= 0 lets n more Runs succeed, then makes the next throw
+    // (0: the next one), as if its thread couldn't start; -1 is off.
+    // TestFailRunDelayMs waits that long first.
     public static int TestFailRunAfter = -1;
     public static int TestFailRunDelayMs = 0;
 
@@ -454,9 +455,10 @@ public static class PkChildProcessJob
     [DllImport("kernel32.dll")]
     private static extern uint GetConsoleOutputCP();
 
-    // .NET's process-start lock: a plain object (5.1, 7.6) through Monitor, a
-    // System.Threading.Lock through its own Enter/Exit, by reflection (5.1 has
-    // no such type).
+    // .NET's process-start lock: a plain object (in Windows PowerShell 5.1's
+    // .NET Framework and PowerShell 7.6's .NET) through Monitor; a
+    // System.Threading.Lock, where newer .NET moves its locks, through its own
+    // Enter/Exit, by reflection since 5.1 has no such type.
     private sealed class StartLock
     {
         public readonly string Kind;
@@ -588,7 +590,7 @@ public static class PkChildProcessJob
     private static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
 
     // A full path's 8.3 short form, or null if it has none that differs. Asked
-    // with the \\?\ prefix (needed past 260 characters on 7), answered without
+    // with the \\?\ prefix (needed past 260 characters on PowerShell 7), answered without
     // it, since CreateProcess refuses a prefixed program path.
     public static string GetShortPath(string path)
     {

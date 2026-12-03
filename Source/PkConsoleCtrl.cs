@@ -23,9 +23,10 @@ public static class PkConsoleCtrl
     public static readonly ManualResetEventSlim DrainComplete = new ManualResetEventSlim(false);
     public static int DrainWaitMs = 65000;
 
-    // Ctrl+C presses: the first starts the abort, the second skips the drain,
-    // the third goes to PowerShell. A press within SkipDebounceMs of the last
-    // counted one is ignored.
+    // Ctrl+C presses: the first starts the abort, the second skips the wait for
+    // running work (force-stops it now), the third goes to PowerShell, which
+    // stops the script. A press within SkipDebounceMs of the last counted one
+    // is ignored.
     public static volatile bool SkipDrain = false;
     public static volatile string PressedKey = null;   // "Ctrl+C" / "Ctrl+Break" once a press started the abort
     public static int SkipDebounceMs = 1000;
@@ -80,8 +81,9 @@ public static class PkConsoleCtrl
                 AbortRequested = true;
                 return true;
             }
-            // An abort is already under way (this press, Request-PkAbort or a
-            // close). A press that follows a counted one too closely is ignored.
+            // An abort is already under way (an earlier press, Request-PkAbort
+            // or a window close). A press too soon after the last counted one
+            // is ignored.
             if (_lastPressTimestamp != 0)
             {
                 double sinceLastMs = (now - _lastPressTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;

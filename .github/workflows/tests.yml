@@ -25,8 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Windows PowerShell 5.1 (shell: powershell), the version the kit targets.
-      # A fresh powershell.exe so the kit's compiled types load clean.
+      # A fresh powershell.exe: a session keeps the C# types it compiled first.
       - name: Run ParallelKit.Harness.ps1
         timeout-minutes: 14
         shell: powershell
@@ -46,9 +45,10 @@ jobs:
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
           exit $LASTEXITCODE
 
-      # Dumps of an AH case or the harness that hung, if any; also on a canceled
-      # job (a timed-out one). The same in harness-pwsh and module.yml's jobs;
-      # the folder is set per step, as a job's env can't use the runner context.
+      # Dumps of a harness case (section AH) or of the harness itself that hung,
+      # if any; also on a canceled (timed-out) job. The same in harness-pwsh and
+      # module.yml's jobs; the folder is set per step, as a job's env can't use
+      # the runner context.
       - name: Upload the dumps of cases that hung
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7

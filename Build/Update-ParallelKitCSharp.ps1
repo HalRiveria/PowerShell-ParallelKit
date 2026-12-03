@@ -110,11 +110,12 @@ try {
     if ($null -eq $dotnet) { throw "Update-ParallelKitCSharp: -Compile needs the .NET SDK (dotnet) on PATH." }
     $runtime = (& $pwsh.Source -NoProfile -Command '[Environment]::Version.ToString(2)').Trim()
     $targetFramework = 'net' + $runtime
-    # Analyzer rules checked on top of the compiler's own warnings: ones about
-    # real faults, all clean today. Left out on purpose: style rules, and ones
-    # this code breaks deliberately (catch-all handlers that report the
-    # failure; DllImport of kernel32, a KnownDLL; handles a catch block
-    # releases, which the dispose rule can't follow).
+    # Analyzer rules checked on top of the compiler's warnings: ones about real
+    # faults. Left out on purpose: style rules, and ones this code breaks
+    # deliberately: catch-all handlers that report the failure, DllImport
+    # without a search-path attribute (kernel32 is a KnownDLL, always loaded
+    # from System32), and handles a catch block releases, which the dispose rule
+    # can't follow.
     $rules = @('CA1069', 'CA2002', 'CA2011', 'CA2013', 'CA2101', 'CA2200', 'CA2201', 'CA2208', 'CA2213', 'CA2216', 'CA2219', 'CA2241')
     $config = @('is_global = true') + @($rules | ForEach-Object { 'dotnet_diagnostic.' + $_ + '.severity = warning' })
     foreach ($source in $sources) {

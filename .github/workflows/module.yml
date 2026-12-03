@@ -1,7 +1,8 @@
 name: Module
 
-# Tests the kit as a module and packs it for the Gallery (kept with the run,
-# not published): the whole harness before a release, the MODULE sections else.
+# Tests the kit as a module and packs it for the Gallery (kept with the run, not
+# published): the whole harness on a push to a release/ or version/ branch, the
+# module sections (-Section MODULE) on everything else.
 on:
   push:
     branches: ['release/**', 'version/**']
