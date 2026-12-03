@@ -5277,6 +5277,35 @@ Test-Assert ($bcOut.Errors.Count -eq 0) ("a mandatory CancelToken and Mandatory 
 $bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ A = 1 }) -WorkerScript { param([Parameter(Mandatory, ParameterSetName = 'A')]$A, [Parameter(Mandatory, ParameterSetName = 'B')]$B) $A }
 Test-Assert ($bcOut.Errors.Count -eq 0) ("a worker with parameter sets isn't refused for the other set's mandatory parameter (" + $bcOut.Errors.Count + " errors)")
 
+# A function's own scriptblock (${function:Name}) works as -WorkerScript, in
+# both forms, function f { param(...) } and function f(...): its parameters
+# are read, CancelToken is filled in, a missing mandatory one is refused up
+# front, and the function's own top level may use $script:, as a { } block's
+# may.
+function Get-HarnessFnWorker { param([int]$Id, $CancelToken) return ([string]$Id + ':' + ($CancelToken -is [System.Threading.CancellationToken])) }
+function Get-HarnessFnWorkerInline([int]$Id, [Parameter(Mandatory)][string]$Name) { return ([string]$Id + $Name) }
+$bcFnResults = [System.Collections.Generic.List[object]]::new()
+$bcError = $null
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 1 }, @{ Id = 2 }) -WorkerScript ${function:Get-HarnessFnWorker} -ResultHandler { param($r) $bcFnResults.Add($r) }.GetNewClosure() } catch { $bcError = [string]$_ }
+$bcFnText = (@($bcFnResults | Sort-Object) -join ',')
+Test-Assert ($null -eq $bcError -and $bcFnText -eq '1:True,2:True') ("-WorkerScript `${function:Name} with a param() block: its jobs bind and CancelToken is filled in (" + $bcFnText + ", error: " + $bcError + ")")
+$bcFnResults = [System.Collections.Generic.List[object]]::new()
+$bcError = $null
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 1; Name = 'a' }, @{ Id = 2; Name = 'b' }) -WorkerScript ${function:Get-HarnessFnWorkerInline} -ResultHandler { param($r) $bcFnResults.Add($r) }.GetNewClosure() } catch { $bcError = [string]$_ }
+$bcFnText = (@($bcFnResults | Sort-Object) -join ',')
+Test-Assert ($null -eq $bcError -and $bcFnText -eq '1a,2b') ("and declared as function f(...) (" + $bcFnText + ", error: " + $bcError + ")")
+$bcError = $null
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 1; Name = 'a' }, @{ Id = 2 }) -WorkerScript ${function:Get-HarnessFnWorkerInline} } catch { $bcError = [string]$_ }
+Test-Assert ($bcError -match "job 1 doesn't supply 'Name'") ("and its missing mandatory parameter is refused before anything starts (" + $bcError + ")")
+function Get-HarnessFnScriptVar { param($Id) $script:bcFnCount = $Id; & { $script:bcFnNested } }
+function Get-HarnessFnScriptVarInline($Id) { $script:bcFnCount = $Id }
+$bcFindings = Test-PkWorkerSafety -WorkerScript ${function:Get-HarnessFnScriptVar}
+$bcFindings = @($bcFindings | Where-Object { $_.Rule -eq 'ScriptVariable' })
+Test-Assert ($bcFindings.Count -eq 1 -and $bcFindings[0].Text -like '*bcFnNested*') ("`${function:Name}: `$script: at the function's top level isn't flagged, in a nested block it is (" + (@($bcFindings | ForEach-Object { $_.Text }) -join ' | ') + ")")
+$bcFindings = Test-PkWorkerSafety -WorkerScript ${function:Get-HarnessFnScriptVarInline}
+$bcFindings = @($bcFindings | Where-Object { $_.Rule -eq 'ScriptVariable' })
+Test-Assert ($bcFindings.Count -eq 0) ("and the same for function f(...) (" + (@($bcFindings | ForEach-Object { $_.Text }) -join ' | ') + ")")
+
 # A code page read from a CSV or config file is a string.
 $bcResolve = { param($e) & (Get-Module ParallelKit) { param($x) try { (Resolve-PkEncoding -Encoding $x).CodePage } catch { 'refused' } } $e }
 $bcCodePages = @((& $bcResolve '65001'), (& $bcResolve ' 437 '), (& $bcResolve 65001), (& $bcResolve ([long]65001)))
