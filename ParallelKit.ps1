@@ -1539,8 +1539,10 @@ function ConvertTo-PkArgumentString {
     # batch-file program they also write a quote as "" instead of \", which
     # cmd.exe can't be tricked by. This function's own output uses \": for
     # those, give the kit the list instead. Not covered for those programs
-    # either way: cmd expands %NAME% inside quotes, and splits batch arguments
-    # at = (left unquoted, since some programs read NAME=value themselves).
+    # either way: cmd expands %NAME% inside quotes (and, with delayed expansion
+    # on, !NAME!, dropping a ^ from an argument that holds a !), and splits
+    # batch arguments at = (left unquoted, since some programs read NAME=value
+    # themselves).
     # .PARAMETER Arguments
     # The arguments, in order. A $null one is left out; an empty string is passed
     # as "". A file or folder object (from Get-ChildItem or Get-Item) is its full
