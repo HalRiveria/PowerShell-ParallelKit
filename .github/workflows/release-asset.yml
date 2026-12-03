@@ -17,7 +17,8 @@ permissions:
 jobs:
   attach:
     name: Attach ParallelKit.ps1
-    # Windows, so the attached file has Windows (CRLF) line endings.
+    # Windows, for powershell.exe; the file's CRLF line endings come from
+    # .gitattributes.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7

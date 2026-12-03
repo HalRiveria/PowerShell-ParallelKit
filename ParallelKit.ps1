@@ -14,9 +14,9 @@
 # hanging or crashing.
 #
 # Works under Set-StrictMode: read job hashtables as $job['Name'], never
-# $job.Name, which throws there for a key that isn't set yet. State lives in
-# the static [PkState] class, never in $script: variables: a function called
-# from a .GetNewClosure() block can see an empty $script: scope.
+# $job.Name, which throws there for a key that isn't set. State lives in the
+# static [PkState] class, not $script: variables: a kit function called from a
+# .GetNewClosure() block can find its $script: scope empty.
 
 # Add-Type needs FullLanguage: say so, rather than fail on Add-Type's error.
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
@@ -25,12 +25,10 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
         "Ask whoever manages the machine to allow this script, or run it where that policy doesn't apply.")
 }
 
-# The kit runs as a module, so a callback you pass in sees your variables,
-# never the kit's, and the private helpers stay out of your session. The .ps1
-# makes itself one in memory: it removes a copy loaded earlier, and its
-# New-Module's -ErrorAction Stop makes a throw in here (the stale-types check)
-# stop the script that loads the kit. Build/New-ParallelKitModule.ps1 leaves
-# that wrapper out of the module it makes.
+# Loaded as an in-memory module, so the kit's own variables and helpers stay out
+# of your session. New-Module's -ErrorAction Stop makes a throw in here stop the
+# script that loads the kit; Build/New-ParallelKitModule.ps1 leaves this wrapper
+# out.
 Get-Module -Name ParallelKit | Remove-Module
 New-Module -Name ParallelKit -ErrorAction Stop -ScriptBlock {
 
@@ -67,10 +65,10 @@ public static class PkConsoleCtrl
     public static readonly ManualResetEventSlim DrainComplete = new ManualResetEventSlim(false);
     public static int DrainWaitMs = 65000;
 
-    // Ctrl+C presses: the first starts the abort, the next skips the drain
-    // (force-stops running jobs now), the one after that is let through to
-    // PowerShell, which stops the script. A press within SkipDebounceMs of
-    // the last counted one is a double tap or key repeat, and is ignored.
+    // Ctrl+C presses: the first starts the abort, the second skips the wait for
+    // running work (force-stops it now), the third goes to PowerShell, which
+    // stops the script. A press within SkipDebounceMs of the last counted one
+    // is ignored.
     public static volatile bool SkipDrain = false;
     public static volatile string PressedKey = null;   // "Ctrl+C" / "Ctrl+Break" once a press started the abort
     public static int SkipDebounceMs = 1000;
@@ -125,8 +123,9 @@ public static class PkConsoleCtrl
                 AbortRequested = true;
                 return true;
             }
-            // An abort is already under way (this press, Request-PkAbort or a
-            // close). A press that follows a counted one too closely is ignored.
+            // An abort is already under way (an earlier press, Request-PkAbort
+            // or a window close). A press too soon after the last counted one
+            // is ignored.
             if (_lastPressTimestamp != 0)
             {
                 double sinceLastMs = (now - _lastPressTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -261,25 +260,8 @@ public sealed class PkStartedProcess
     public StreamReader Stderr;
 }
 
-// Reads one of a program's output streams to its end, in chunks, so what has
-// arrived can be taken at any time (Snapshot): something the program started
-// can hold the stream open long after it exits. The first snapshot taken
-// before the end is the stream's text from then on, and the task's result;
-// without one, the result is the whole text. The read goes on to the end
-// either way, dropping what it no longer needs, so nothing that writes to the
-// stream blocks on a full pipe. The reader is closed there.
-//
-// No text ends in half a character: the decoder carries one split across two
-// reads over to the next, and a snapshot leaves out a surrogate pair's first
-// half whose second hasn't arrived. With a cap (maxChars), only the first half
-// and the last half of a longer stream are kept, never split inside a pair,
-// and DroppedChars counts the rest.
-//
-// Each read has a thread of its own (LongRunning), not a pool thread: it
-// blocks until every holder of the stream's write end has let go (at the
-// latest when PowerShell exits: they're in the Job Object). Leftover programs
-// holding their output would otherwise use up the pool, and a new program's
-// reads would wait for it to grow and hit their stream timeout.
+// Reads an output stream to its end on a thread of its own, so what has
+// arrived can be taken at any time (Snapshot) while a leftover child holds it.
 public sealed class PkStreamReadTask : Task<string>
 {
     private sealed class Buffer
@@ -292,11 +274,9 @@ public sealed class PkStreamReadTask : Task<string>
         private string _kept;
         private readonly object _gate = new object();
         public volatile bool ReaderClosed;
-        // The cap's tail: the last chars read, a ring once it's full. It
-        // grows with the output, so a cap costs nothing until output reaches
-        // it. _tailCap is 0 with no cap. A head that turns away a pair's
-        // first half gives the tail its slot, before the tail is allocated,
-        // so output that fits the cap is kept whole.
+        // The cap's tail: the last chars read, a ring once full, grown with the
+        // output. _tailCap is 0 with no cap; it grows by one when the head
+        // hands it the first half of a surrogate pair it can't keep.
         private readonly int _headCap;
         private int _tailCap;
         private bool _headFull;
@@ -409,10 +389,9 @@ public sealed class PkStreamReadTask : Task<string>
     private readonly Buffer _buffer;
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
-    // Harness only: n >= 0 makes the Run after the next n throw, as one whose
-    // thread can't be created would; -1, the default, is off. With
-    // TestFailRunDelayMs above 0, that Run waits that long before throwing, so
-    // a program that ends at once has exited by then.
+    // Harness only: n >= 0 lets n more Runs succeed, then makes the next throw
+    // (0: the next one), as if its thread couldn't start; -1 is off.
+    // TestFailRunDelayMs waits that long first.
     public static int TestFailRunAfter = -1;
     public static int TestFailRunDelayMs = 0;
 
@@ -443,12 +422,9 @@ public sealed class PkStreamReadTask : Task<string>
     public bool TestReaderClosed { get { return _buffer.ReaderClosed; } }
 }
 
-// A Windows Job Object with KILL_ON_JOB_CLOSE: every child process assigned
-// to it dies when this process exits for ANY reason, force-kill included.
-// Each program the kit starts also gets a job of its own (its tree job),
-// nested in that one, so the program and everything it started can be
-// killed at once (KillTree), including a child whose parent has already
-// exited, which taskkill /T can't find.
+// A Job Object with KILL_ON_JOB_CLOSE: everything in it dies when this process
+// exits, force-kill included. Each program also gets a nested tree job, so
+// KillTree ends it and everything it started, orphans included.
 public static class PkChildProcessJob
 {
     private const int JobObjectExtendedLimitInformation = 9;
@@ -511,10 +487,8 @@ public static class PkChildProcessJob
     }
     private static readonly ConditionalWeakTable<Process, TreeJob> _treeJobs = new ConditionalWeakTable<Process, TreeJob>();
 
-    // Harness only: start programs without a tree job, to test the taskkill
-    // path; or have TryStart's first CreateProcess, with the tree job, count
-    // as refused, to test its retry without one. TestFailTerminate makes
-    // KillTree's TerminateJobObject count as refused, leaving the tree running.
+    // Harness only: start without a tree job, have TryStart's first try with it
+    // count as refused, or have KillTree's TerminateJobObject count as refused.
     public static bool TestNoTreeJob = false;
     public static bool TestRefuseTreeJob = false;
     public static bool TestFailTerminate = false;
@@ -525,11 +499,9 @@ public static class PkChildProcessJob
         catch (ArgumentException) { CloseHandle(treeJob); }   // already has one: a second Assign of the same Process
     }
 
-    // Kills every process in the program's tree job. False if it has none,
-    // or Windows refused: Stop-PkProcessTree then uses taskkill. The job stays open
-    // until ReleaseTree (Complete-PkProcess, or the kit's own kill paths) or
-    // garbage collection, so a second KillTree, as -KillTreeOnExit makes
-    // after a time-limit kill or a force-stop, ends an empty job and succeeds.
+    // Ends every process in the program's tree job; false with no tree job or
+    // on a refusal. The job stays open until ReleaseTree, so a second KillTree
+    // ends an empty job and succeeds.
     public static bool KillTree(Process process)
     {
         if (process == null) { return false; }
@@ -606,12 +578,9 @@ public static class PkChildProcessJob
         }
     }
 
-    // Never throws: a failed assignment only loses the force-kill cleanup
-    // for that one process. Once it's in the kit's job, it also gets a tree
-    // job (Windows nests it); without one, a kill uses taskkill. reason says
-    // why it failed ("Win32 error 5", or what was thrown), null when it
-    // worked. Per call: LastError is shared, and another thread's start can
-    // change it before the caller reads it.
+    // Never throws: a failed assignment only loses cleanup for that process. A
+    // program in the kit's job gets a nested tree job too. reason is why it
+    // failed, null when it worked (LastError is shared across threads).
     public static bool Assign(System.Diagnostics.Process process, out string reason)
     {
         reason = null;
@@ -640,25 +609,8 @@ public static class PkChildProcessJob
     }
 
     // ---- Starting a program inside the job from its first instruction ----
-    //
-    // Process.Start can only be followed by Assign, so a program that starts a
-    // child straight away (cmd /c tool.exe) can do so before it's in the job,
-    // and that child survives a force-kill. TryStart has Windows put the
-    // program in the job as it creates it (PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    // Windows 10 / Server 2016+), so its children join too.
-    //
-    // Everything else copies Process.Start with UseShellExecute = false:
-    // command line, Windows' own search for a bare name, CREATE_NO_WINDOW,
-    // redirected stdout/stderr, and the default encoding. stdin is NUL, or
-    // PowerShell's own as Process.Start passes it.
-    //
-    // The pipe ends the child writes to must be inheritable while it's
-    // created, and a plain Process.Start elsewhere in PowerShell inherits
-    // every inheritable handle: it would hold our output open until it exits.
-    // .NET's own start lock keeps those apart, so TryStart takes it (found by
-    // reflection) and returns null, for Process.Start plus Assign, when it
-    // isn't there in a form it knows. The handle list keeps our child from
-    // inheriting anyone else's handles.
+    // Process.Start then Assign lets an immediate child escape the job, so
+    // TryStart creates the program in it, holding .NET's start lock.
 
     private const uint CREATE_SUSPENDED = 0x4;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x400;
@@ -746,10 +698,10 @@ public static class PkChildProcessJob
     [DllImport("kernel32.dll")]
     private static extern uint GetConsoleOutputCP();
 
-    // .NET's process-start lock: a plain object (5.1, 7.6) is held with
-    // Monitor; a System.Threading.Lock (where newer .NET is moving its locks)
-    // through its own Enter/Exit, by reflection since 5.1 has no such type.
-    // Monitor on a Lock wouldn't keep out its Enter, hence the type check.
+    // .NET's process-start lock: a plain object (in Windows PowerShell 5.1's
+    // .NET Framework and PowerShell 7.6's .NET) through Monitor; a
+    // System.Threading.Lock, where newer .NET moves its locks, through its own
+    // Enter/Exit, by reflection since 5.1 has no such type.
     private sealed class StartLock
     {
         public readonly string Kind;
@@ -851,11 +803,9 @@ public static class PkChildProcessJob
     public static bool TestFailSetup = false;
     public static bool TestFailReaders = false;
 
-    // How programs start here, for Initialize-ParallelKit: "CreatedInJob"
-    // (TryStart), "AddedToJob" (Process.Start, then the job: no usable start
-    // lock, or the harness switch), or "NoJob" (the job couldn't be set up,
-    // so nothing is cleaned up on a kill). A single start can still fall back
-    // from CreatedInJob when its setup fails; that warns.
+    // How programs start, for Initialize-ParallelKit: CreatedInJob (TryStart),
+    // AddedToJob (Process.Start, then the job) or NoJob (no cleanup on a kill).
+    // One start can still fall back, with a warning.
     public static string StartMode
     {
         get
@@ -870,10 +820,8 @@ public static class PkChildProcessJob
     private static int _fallbackWarned = 0;
     public static bool ClaimFallbackWarning() { return Interlocked.Exchange(ref _fallbackWarned, 1) == 0; }
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
-    // The same, once each, for a Job Object that couldn't be set up when
-    // first needed, for a running program Windows wouldn't add to it, and for
-    // -KillTreeOnExit on a program without a tree job, or whose tree job
-    // Windows wouldn't end.
+    // The same, once each: no Job Object, a program Windows wouldn't add to it,
+    // -KillTreeOnExit without a tree job, and a tree job Windows wouldn't end.
     private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0, _killTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }
@@ -884,11 +832,9 @@ public static class PkChildProcessJob
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
 
-    // The 8.3 short form of a full path, or null when it has none that differs:
-    // the path doesn't exist, isn't rooted, or the volume doesn't make short
-    // names. Asked with the \\?\ prefix, which works past 260 characters on
-    // both runtimes (without it, PowerShell 7 fails there); the answer comes
-    // back without it, since CreateProcess refuses a prefixed program path.
+    // A full path's 8.3 short form, or null if it has none that differs. Asked
+    // with the \\?\ prefix (needed past 260 characters on PowerShell 7), answered without
+    // it, since CreateProcess refuses a prefixed program path.
     public static string GetShortPath(string path)
     {
         if (string.IsNullOrEmpty(path)) { return null; }
@@ -957,12 +903,8 @@ public static class PkChildProcessJob
         return nul;
     }
 
-    // Starts the program in the job, or returns null when it can't do that
-    // safely: the caller then uses Process.Start and Assign. fallbackReason
-    // says why, for the caller's one-time warning; it stays null where no
-    // warning is due (no job, which has its own; the harness switch). Throws
-    // Win32Exception when Windows refuses to create the program, as
-    // Process.Start does. encoding null: the console's output code page.
+    // Starts the program in the job, or returns null (with fallbackReason) for
+    // Process.Start and Assign. Throws as Process.Start does.
     public static PkStartedProcess TryStart(string fileName, string arguments, string workingDirectory, Encoding encoding, bool inheritStdin, out string fallbackReason)
     {
         fallbackReason = null;
@@ -997,10 +939,9 @@ public static class PkChildProcessJob
                     CreateOutputPipe(out outRead, out outWrite);
                     CreateOutputPipe(out errRead, out errWrite);
 
-                    // NUL, so a program that reads its input gets the end of it
-                    // at once. Or, asked for, PowerShell's own as Process.Start
-                    // passes it: listed only if inheritable, the only case the
-                    // child could use it.
+                    // NUL, so a program reading its input gets the end at once;
+                    // or, asked for, PowerShell's own, listed only if
+                    // inheritable.
                     bool stdinInherit = true;
                     if (inheritStdin)
                     {
@@ -1058,10 +999,9 @@ public static class PkChildProcessJob
                 if (started) { started = CreateProcess(null, commandLine, IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, dir, ref si, out pi); }
                 if (!started && jobCount == 2)
                 {
-                    // Once more without the tree job, in case that's what Windows
-                    // refused (nesting it): the program still starts, and a kill
-                    // then uses taskkill. A program that can't start at all fails
-                    // again, with its own error.
+                    // Once more without the tree job, in case nesting it is
+                    // what Windows refused; a program that can't start fails
+                    // again with its own error.
                     DeleteProcThreadAttributeList(attrList); attrReady = false;
                     CloseHandle(treeJob); treeJob = IntPtr.Zero; jobCount = 1;
                     int retryError = SetStartAttributes(attrList, attrSize, handleArr, handleCount, jobArr, jobCount);
@@ -1138,9 +1078,8 @@ public static class PkChildProcessJob
 '@ -Language CSharp
 }
 
-# A session that loaded another version keeps that one's compiled types. Say
-# so, rather than fail later with a missing-method error. Keep this number in
-# sync with [PkState]::TypesVersion.
+# Another version's compiled types stay loaded: say so rather than fail later.
+# Keep in step with [PkState]::TypesVersion.
 if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 16) {
     throw "ParallelKit: this PowerShell session already loaded a different version of the kit, and its compiled parts can't be swapped out. Close this window and start a new one."
 }
@@ -1183,9 +1122,9 @@ function Invoke-PkMessageHandler {
     $handler = [PkState]::MessageHandler
     if ($null -ne $handler) {
         try {
-            # Invoke-PkCallback's do/while, inlined: its warning is itself a
-            # message. Warns on the console, once per handler (a note on the
-            # scriptblock).
+            # Invoke-PkCallback's do/while, inlined. Its warning goes straight
+            # to the console, not through the handler that just misbehaved; once
+            # per handler.
             $handlerDone = $false
             do { $null = & $handler $Message $Level; $handlerDone = $true } while ($false)
             if (-not $handlerDone -and $null -eq $handler.PSObject.Properties['PkLoopWarned']) {
@@ -1245,16 +1184,12 @@ function Receive-PkWorkerMessage {
 }
 
 function Invoke-PkCallback {
-    # Calls one of the caller's callbacks and returns its output. A `continue`
-    # or `break` in a callback goes to the nearest loop on the call stack, even
-    # across the module boundary: one of the kit's, which then skips its
-    # bookkeeping or never ends. This do/while catches it instead, so it ends
-    # only the callback, like `return`. A labeled `break outer` still reaches
-    # the caller's loop. Inlined where a callback runs per job or per result
-    # (on 5.1 this call more than doubled the dispatcher's own time per job),
-    # in Invoke-PkMessageHandler, and for -GroupProvider in
-    # Invoke-PkProcessDispatchCore, which counts the values it outputs.
-    # pk-prefixed: in a worker, a callback without .GetNewClosure() sees this frame.
+    # Calls a caller's callback. A continue or break in it would jump to the
+    # nearest loop on the call stack, one of the kit's; the do/while catches it,
+    # so it ends only the callback. Inlined where a callback runs per job or per
+    # result, since the call is costly on 5.1. Variables are pk-prefixed: in a
+    # worker, a callback without .GetNewClosure() can read this function's
+    # variables by name.
     param(
         [Parameter(Mandatory)][scriptblock]$PkCallback,
         [object[]]$PkArgs = @(),
@@ -1269,9 +1204,8 @@ function Invoke-PkCallback {
 }
 
 function Write-PkCallbackLoopWarning {
-    # For a callback that used continue/break (see Invoke-PkCallback). Warns
-    # once per -PkName in a run. -PkContext is the run's @{ Prefix; Warned }:
-    # Prefix names the engine, Warned the names already warned about.
+    # Warns once per -PkName in a run that a callback used continue/break.
+    # -PkContext is the run's @{ Prefix; Warned }.
     param([string]$PkName, [hashtable]$PkContext)
     $pkWarned = $PkContext['Warned']
     if ($pkWarned.ContainsKey($PkName)) { return }
@@ -1292,9 +1226,9 @@ function Register-PkAbortHandler {
 }
 
 function Initialize-PkChildProcessJob {
-    # -Once: warn only the first time it fails in this session. For the
-    # setup a start does when nothing set the job up first, which retries on
-    # every start after a failure. Write-PkMessage: a start can be in a worker.
+    # -Once: warn only on the first failure this session, since every start that
+    # finds no Job Object retries the setup. Write-PkMessage, because a start
+    # can run in a worker.
     param([switch]$Once)
     if ([PkChildProcessJob]::Initialize()) { return $true }
     if (-not $Once -or [PkChildProcessJob]::ClaimInitWarning()) {
@@ -1320,7 +1254,7 @@ function Initialize-ParallelKit {
     param()
     $handlerOk = Register-PkAbortHandler
     $jobOk     = Initialize-PkChildProcessJob
-    # The header's Version line: the version PR changes both, and the harness
+    # Keep in step with the Version line in this file's header; the harness
     # checks they match.
     $version = [version]'4.2'
     return [pscustomobject][ordered]@{ AbortHandler = $handlerOk; ChildProcessJob = $jobOk; Version = $version; StartMode = [PkChildProcessJob]::StartMode }
@@ -1408,7 +1342,8 @@ function Test-PkAbortSignal {
         }
         $pressedKey = [PkConsoleCtrl]::PressedKey
         $abortMessage = if ([PkState]::CloseAbort) {
-            # No drain on a close: Windows ends the process within seconds.
+            # A window close doesn't wait for running work: Windows ends the
+            # process within seconds.
             "[ABORT] Window close detected - stopping current jobs now..."
         } elseif ($null -ne $pressedKey) {
             "[ABORT] " + $pressedKey + " detected - finishing current jobs, please wait... Press Ctrl+C again to stop them now."
@@ -1462,8 +1397,9 @@ function Get-PkForceStopReason {
 }
 
 function Complete-PkAbortDrain {
-    # Releases the native handler thread. Idempotent; safe on a run that was
-    # never aborted.
+    # Sets DrainComplete, releasing the native console handler's thread that
+    # waits on it after a window close. Idempotent; safe on a run that was never
+    # aborted.
     try { [PkConsoleCtrl]::DrainComplete.Set() } catch { }   # nothing useful to do if the event itself is broken
 }
 
@@ -1498,9 +1434,8 @@ function Invoke-PkRun {
         [bool]$DisableQuickEdit = $true,
         [bool]$KeepAwake = $true
     )
-    # Already inside a run: just run it. Re-arming would wipe the outer run's
-    # abort state, and disarming afterwards would leave the rest of it
-    # unprotected.
+    # Already in a run: re-arming would wipe the outer run's abort state, and
+    # disarming would leave the rest of it unprotected.
     if ([PkConsoleCtrl]::RunActive) {
         & $ScriptBlock
         return
@@ -1571,13 +1506,9 @@ function ConvertTo-PkArgumentString {
 }
 
 function ConvertTo-PkArgumentStringCore {
-    # ConvertTo-PkArgumentString's body. -ForBatchFile: for cmd.exe or a .bat
-    # or .cmd, whose command line cmd.exe reads first, a quote is written ""
-    # instead of \". cmd.exe counts every quote, \" included, so with \" an
-    # argument like a" & del ... & " runs a second command. "" keeps the count
-    # even, and the C runtime (not the old msvcrt.dll) still reads it as one
-    # quote in a program the batch file passes %* to. A line break would end
-    # cmd.exe's command line, so it's refused.
+    # ConvertTo-PkArgumentString's body. -ForBatchFile writes a quote as ""
+    # (cmd.exe counts every quote, so \" lets an argument run a second command).
+    # A line break is refused: it ends cmd.exe's command line.
     param(
         [AllowNull()]
         [AllowEmptyCollection()]
@@ -1603,10 +1534,9 @@ function ConvertTo-PkArgumentStringCore {
         if ($arg.IndexOf([char]0) -ge 0) {
             throw ("Arguments element " + $position + " contains a NUL character, which can't be passed on a command line: Windows would end the command line there and drop the rest, later arguments included. Pass it another way (a file, an environment variable).")
         }
-        # The C runtime only needs whitespace and quotes quoted. The rest are for
-        # cmd.exe, which runs a .bat/.cmd: it acts on & | < > ^ ( ) outside
-        # quotes and splits batch arguments at , ; Quoting them is harmless
-        # to other programs.
+        # The C runtime only needs whitespace and quotes quoted; cmd.exe also
+        # acts on & | < > ^ ( ) and splits batch arguments at , ; Quoting those
+        # is harmless to other programs.
         if ($arg.Length -gt 0 -and $arg.IndexOfAny([char[]]@(' ', "`t", "`n", "`v", '"', '&', '|', '<', '>', '^', '(', ')', ',', ';')) -lt 0) {
             $parts.Add($arg)
             continue
@@ -1641,11 +1571,9 @@ function ConvertTo-PkArgumentStringCore {
 }
 
 function Resolve-PkArgumentList {
-    # -Arguments as given -> the command line: a string as written, a list
-    # quoted one argument per element (a [string] cast would join it with
-    # spaces, or $OFS), a lone file or folder object as its full path.
-    # -FilePath picks batch-file quoting for cmd.exe or a .bat or .cmd. A bare
-    # name only finds an .exe, so a batch file always has its extension here.
+    # -Arguments -> the command line: a string as written, a list quoted per
+    # element, a file object as its path. -FilePath picks batch-file quoting for
+    # cmd.exe, .bat and .cmd.
     param($Arguments, [string]$FilePath = '')
     if ($null -eq $Arguments) { return '' }
     if ($Arguments -is [string]) { return $Arguments }
@@ -1653,10 +1581,9 @@ function Resolve-PkArgumentList {
         throw ("Arguments must be one string or a list of arguments (got a " + $Arguments.GetType().Name + ").")
     }
     if ($Arguments -is [System.Collections.IEnumerable] -or $Arguments -is [System.IO.FileSystemInfo]) {
-        # Windows drops trailing dots and spaces from a file name, so
-        # 'run.cmd.' still runs through cmd.exe. cmd.exe itself, given a list
-        # (cmd /c tool "a b"), reads its command line the same way, so it gets
-        # the same quoting, under a drive-relative path (C:cmd.exe) too.
+        # Windows drops trailing dots and spaces, so 'run.cmd.' runs through
+        # cmd.exe too; cmd.exe itself, even drive-relative (C:cmd.exe), reads
+        # its command line the same way.
         $exeName = $FilePath.Trim().Trim('"').TrimEnd(' ', '.')
         $forBatchFile = ($exeName -match '\.(bat|cmd)$' -or $exeName -match '(^|[\\/:])cmd(\.exe)?$')
         return (ConvertTo-PkArgumentStringCore -Arguments @($Arguments) -ForBatchFile:$forBatchFile)
@@ -1665,16 +1592,15 @@ function Resolve-PkArgumentList {
 }
 
 function Resolve-PkEncoding {
-    # -OutputEncoding as given (an Encoding, a code page number, or a name
-    # like 'utf-8' or 'utf8') -> an Encoding, or $null for "not set". A code
-    # page can come as a string of digits too ('65001' from a CSV or config).
+    # -OutputEncoding (an Encoding, a code page, possibly as digits, or a name)
+    # -> an Encoding, or $null for not set.
     param($Encoding)
     if ($null -eq $Encoding -or ($Encoding -is [string] -and $Encoding -eq '')) { return $null }
     if ($Encoding -is [System.Text.Encoding]) { return $Encoding }
     # .NET Framework doesn't know the name 'utf8'; no BOM either way, since
     # this only decodes.
     if ($Encoding -is [string] -and $Encoding -in @('utf8', 'utf-8')) { return [System.Text.UTF8Encoding]::new($false) }
-    # Any whole number, too: ConvertFrom-Json on 7 gives an Int64.
+    # Any whole number, too: ConvertFrom-Json on PowerShell 7 gives an Int64.
     $codePage = 0
     $digits = ([string]$Encoding).Trim()
     if ($digits -match '^[0-9]+$' -and [int]::TryParse($digits, [ref]$codePage)) { $Encoding = $codePage }
@@ -1687,11 +1613,9 @@ function Resolve-PkEncoding {
 }
 
 function Resolve-PkFileSystemPath {
-    # A path the way PowerShell reads it, turned into one Windows can use:
-    # relative to the current location, or on a drive like Data:\ or ~.
-    # Anything that isn't a file-system path to PowerShell (relative while
-    # the current location is HKLM:, say) is taken relative to $Here, the
-    # last file-system location.
+    # A PowerShell path -> one Windows can use: relative to the current
+    # location, or on a PS drive. A path that isn't a file-system one to
+    # PowerShell is taken relative to $Here, the last file-system location.
     param([string]$Path, [string]$Here, [System.Management.Automation.SessionState]$CallerState)
     # Only a complete path goes straight through. \tools and C:tools depend on
     # a current drive and folder, which are PowerShell's here, not the process's.
@@ -1703,9 +1627,8 @@ function Resolve-PkFileSystemPath {
         $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
         if ($provider.Name -eq 'FileSystem') { return $resolved }
     } catch { $lookupFailed = $true }
-    # A drive this module can't see: New-PSDrive inside the caller's function
-    # makes one visible only from that function. Ask again from there, the
-    # way Get-PkCallerFunction does (see its notes on InvokeScript).
+    # A drive only the caller's function can see (New-PSDrive inside it): ask
+    # again from there, as Get-PkCallerFunction does.
     if ($lookupFailed -and $null -ne $CallerState) {
         $q = [string][char]39
         $text = @'
@@ -1781,9 +1704,8 @@ function Start-PkProcess {
 }
 
 function Start-PkProcessCore {
-    # Start-PkProcess's body. -CallerState: the session of whoever called the
-    # public function, for paths only visible from there. Deep inside the
-    # module, $PSCmdlet no longer leads back to the caller.
+    # Start-PkProcess's body. -CallerState: the public function's caller's
+    # session, for paths only visible from there.
     param(
         [Parameter(Mandatory)]
         [string]$FilePath,
@@ -1815,22 +1737,22 @@ function Start-PkProcessCore {
     }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError  = $true
-    # On the Process.Start path, an empty stdin is a pipe closed at once below.
-    # On .NET Framework with a UTF-8 console, Process.Start itself has written a
-    # byte-order mark into it by then, and takes no encoding to stop that.
+    # Without -InheritStdin, stdin is a pipe closed right after the start, so
+    # the program reads end-of-input at once. On .NET Framework with a UTF-8
+    # console, Process.Start has already written a byte-order mark into it, and
+    # nothing stops that.
     $psi.RedirectStandardInput  = -not $InheritStdin
     $psi.CreateNoWindow         = $true
 
-    # Relative paths mean your current location, not the process's working
-    # directory, which Set-Location never changes. From a location that isn't
-    # on disk (HKLM:) that's the last file-system one. If that folder is gone,
-    # the process's working directory.
+    # Relative paths mean your current location (the last file-system one if
+    # that's HKLM:), not the process's working directory, which Set-Location
+    # never changes.
     $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
     if (-not [System.IO.Directory]::Exists($here)) { $here = $null }
 
-    # In a try/catch: a .NET call that throws doesn't reliably stop the
-    # script, and a $null process would be polled forever. The path handling
-    # is in here too: it throws on characters Windows doesn't allow.
+    # In a try/catch: a .NET call that throws doesn't reliably stop the script,
+    # and a $null process would be polled forever. The path handling throws on
+    # characters Windows doesn't allow.
     $started = $null
     $lengthNote = ""
     try {
@@ -1846,15 +1768,15 @@ function Start-PkProcessCore {
             $psi.FileName = Resolve-PkFileSystemPath -Path $FilePath -Here $here -CallerState $CallerState
         }
         # In the job from its first instruction where possible; otherwise
-        # Process.Start, and the job just after (a child it starts at once
-        # can miss it then).
+        # Process.Start, then the job (a child started at once can miss it).
         $fallbackReason = $null
         $firstError = $null
         while ($true) {
             try {
                 $started = [PkChildProcessJob]::TryStart($psi.FileName, $psi.Arguments, $psi.WorkingDirectory, $encoding, $InheritStdin, [ref]$fallbackReason)
                 if ($null -eq $started) {
-                    # Once per process: the cost is the same for every program after.
+                    # Once per session: every later start falls back the same
+                    # way, at the same cost.
                     if ($null -ne $fallbackReason -and [PkChildProcessJob]::ClaimFallbackWarning()) {
                         Write-PkMessage ("[WARNING] Starting programs with Process.Start and adding them to the Job Object just after, because " + $fallbackReason + ". A child a program starts straight away (cmd /c tool.exe) can escape the cleanup if PowerShell is killed outright. Shown once.") -Level Warn
                     }
@@ -1866,17 +1788,16 @@ function Start-PkProcessCore {
                 break
             } catch {
                 if ($null -ne $firstError) {
-                    # The short names failed too: the first error, for the paths given.
+                    # The 8.3 short-name retry failed too: put the paths back
+                    # and throw the first error.
                     $psi.FileName = $longFile
                     $psi.WorkingDirectory = $longDir
                     throw $firstError
                 }
                 $firstError = $_
-                # Windows refuses a program path of 260 characters or more and
-                # a working folder of 259 or more (it adds a backslash), on both
-                # start paths and even with long paths enabled. The 8.3 short
-                # names, where the volume has them, start fine: one more try
-                # with those.
+                # Windows won't start a program by a path of 260+ characters or
+                # in a folder of 259+, even with long paths on. Try once more
+                # with the 8.3 short names, where the volume has them.
                 $longFile = $psi.FileName
                 $longDir = $psi.WorkingDirectory
                 $shortFile = $null
@@ -1900,7 +1821,8 @@ function Start-PkProcessCore {
         $reason = [string]$_
         if ($_.Exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $_.Exception.InnerException) { $reason = $_.Exception.InnerException.Message }
         if ($lengthNote) { $reason = $reason.TrimEnd('.') + ". " + $lengthNote }
-        # The original goes along as the inner exception: the batch reads Windows' error code from it.
+        # The original goes along as the inner exception:
+        # Get-PkStartFailureCause reads Windows' error code from it.
         throw [System.Management.Automation.RuntimeException]::new("Start-PkProcess: could not start '" + $FilePath + "'" + $tried + ": " + $reason, $_.Exception)
     }
     # The output is read in chunks (PkStreamReadTask), so Complete-PkProcess
@@ -1910,9 +1832,9 @@ function Start-PkProcessCore {
         $stdout = $started.Stdout
         $stderr = $started.Stderr
     } else {
-        # Windows also refuses a program that has already exited (error 5), as
-        # quick ones often have by now: only one still running is a real gap.
-        # With no job at all, the setup above has warned already.
+        # Assign fails with error 5 for a program that has already exited, which
+        # is harmless: only a running one outside the Job Object is worth a
+        # warning. With no Job Object at all, the setup has warned already.
         $assignWhy = $null
         if (-not [PkChildProcessJob]::Assign($proc, [ref]$assignWhy) -and [PkChildProcessJob]::IsInitialized -and -not $proc.HasExited -and [PkChildProcessJob]::ClaimAssignWarning()) {
             Write-PkMessage ("[WARNING] Windows wouldn't add a program to the kit's Job Object (process " + $proc.Id + ", " + $psi.FileName + ": " + $assignWhy + "). It isn't cleaned up if PowerShell is killed outright, and killing it reaches what it started only through taskkill. Shown once.") -Level Warn
@@ -1920,9 +1842,8 @@ function Start-PkProcessCore {
         $stdout = $proc.StandardOutput
         $stderr = $proc.StandardError
     }
-    # The program is running now. If a reader can't start (no thread to be
-    # had), nothing would read its output and nobody would hold the program:
-    # end it and what it started, and fail the start instead.
+    # If a reader can't start, nothing would read the output or hold the
+    # program: end it and what it started, and fail the start.
     $stdoutTask = $null
     try {
         $stdoutTask = [PkStreamReadTask]::Run($stdout, $MaxOutputChars)
@@ -1939,8 +1860,8 @@ function Start-PkProcessCore {
         if ($treeNote) { $failure = "Start-PkProcess: could not start '" + $FilePath + "': its output couldn't be read (" + $reason + "). " + $treeNote }
         throw [System.Management.Automation.RuntimeException]::new($failure, $_.Exception)
     }
-    # The dispatcher's default starter and the batch's starter copy these four
-    # keys onto their job: a new key goes in all three.
+    # Invoke-PkProcessDispatch's default starter and Invoke-PkProcessBatch's
+    # starter copy these four keys onto their jobs: a new key goes in all three.
     return @{
         Proc       = $proc
         StdoutTask = $stdoutTask
@@ -1976,9 +1897,8 @@ function Stop-PkProcessTree {
 }
 
 function Stop-PkProcessTreeCore {
-    # Stop-PkProcessTree's body. The other parameters are for the harness: a
-    # stand-in for taskkill, a shorter wait for it, and a shorter limit on its
-    # argument list.
+    # Stop-PkProcessTree's body. The other parameters are the harness's: a
+    # stand-in taskkill, a shorter wait, a shorter argument-list limit.
     param(
         [AllowEmptyCollection()]
         [System.Diagnostics.Process[]]$Process,
@@ -1992,15 +1912,13 @@ function Stop-PkProcessTreeCore {
     foreach ($p in $Process) { if ($null -ne $p -and $p.HasExited -eq $false -and $null -ne $p.Id) { $alive.Add($p) } }
     if ($alive.Count -eq 0) { return $false }
     $killed = $false
-    # A program the kit started has a tree job: killing that ends the program
-    # and everything it started at once, a child whose parent already exited
-    # included. taskkill /T only finds children through their parent, so it's
-    # for the rest: a program without a tree job, or one Windows wouldn't end.
+    # A tree job ends the program and everything it started, an orphaned child
+    # included; taskkill /T, which finds children only through their parent, is
+    # for the rest.
     $viaTaskkill = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
     foreach ($p in $alive) { if ([PkChildProcessJob]::KillTree($p)) { $killed = $true } else { $viaTaskkill.Add($p) } }
     # One command line for every PID passes Windows' 32,767-character limit at
-    # roughly 2,500-3,000 programs, and then taskkill can't start at all: so as
-    # many taskkill calls as the limit needs.
+    # roughly 2,500 programs: as many taskkill calls as it takes.
     if ($MaxArgumentLength -le 0) { $MaxArgumentLength = 32000 - $TaskkillPath.Length }
     $ids = [int[]]@(foreach ($p in $viaTaskkill) { $p.Id })
     foreach ($taskkillArgs in $(if ($ids.Count -gt 0) { Split-PkTaskkillArgumentList -Ids $ids -MaxLength $MaxArgumentLength })) {
@@ -2021,19 +1939,16 @@ function Stop-PkProcessTreeCore {
                     try { $null = [System.Threading.Tasks.Task]::WaitAll(@($taskkillOut, $taskkillErr), 2000) } catch { }  # the reads only keep the pipes drained; their text isn't used
                 } else {
                     # Still running after its wait (hung, or held up by security
-                    # software): killed, so it isn't left running outside the
-                    # Job Object. The fallback below kills the programs.
+                    # software): killed, so it isn't left outside the Job
+                    # Object. The fallback below kills the programs.
                     try { $taskkill.Kill(); $null = $taskkill.WaitForExit(2000) } catch { }  # it exited between the wait and the kill
                 }
             } finally { $taskkill.Dispose() }
         } catch { }  # taskkill missing or blocked: the fallback below still kills each process itself
     }
-    # taskkill fails if any process in the trees couldn't be killed, even when
-    # it killed the program: one already gone (a child in another listed tree,
-    # or a `cmd /c` that ended once taskkill killed its child, which it does
-    # first) or one it wasn't allowed to kill. So a listed process now gone
-    # counts as killed, even one that just exited on its own. Only
-    # Stop-PkTimedOutJob reads the result, and it only kills overdue programs.
+    # taskkill fails if any process in a tree couldn't be killed, even when it
+    # killed the program, so a listed process now gone counts as killed.
+    # Stop-PkProgramTree reads the result.
     if (-not $killed) {
         foreach ($p in $alive) { if ($p.HasExited) { $killed = $true; break } }
     }
@@ -2051,9 +1966,8 @@ function Stop-PkProcessTreeCore {
 }
 
 function Split-PkTaskkillArgumentList {
-    # taskkill argument lists ('/T /F /PID 1 /PID 2 ...') for these PIDs, as
-    # few as fit, each at most MaxLength characters (a single PID that doesn't
-    # fit still gets a list of its own). Returns a list of strings.
+    # taskkill argument lists ('/T /F /PID 1 /PID 2 ...') for these PIDs, as few
+    # as fit in MaxLength characters each.
     param([int[]]$Ids, [int]$MaxLength)
     $lists = [System.Collections.Generic.List[string]]::new()
     $current = [System.Text.StringBuilder]::new('/T /F')
@@ -2073,23 +1987,30 @@ function Split-PkTaskkillArgumentList {
 }
 
 function Stop-PkJobProcess {
-    # The dispatcher's force-stop: every running job's tree in one
-    # Stop-PkProcessTree call. A custom starter's .Proc may not be a Process;
-    # those are skipped. Stop-PkProcessTree passes over a program that has
-    # exited; with -KillTreeOnExit, what that left running goes as well.
-    param([System.Collections.Generic.List[hashtable]]$Jobs)
+    # Kills every running job's program in one Stop-PkProcessTree call (one
+    # taskkill at most), then ends each killed program's tree job once more and
+    # warns, with -Why, if Windows won't; then -KillTreeOnExit's leftovers. Used
+    # by the dispatcher's force-stop and Invoke-PkProcessWithTimeout's cleanup.
+    param([System.Collections.Generic.List[hashtable]]$Jobs, [string]$Why = 'a force-stop')
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
+    $running = @(foreach ($p in $procs) { if ($p.HasExited -eq $false) { $p } })
     try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
+    # Each killed program's tree job again, as Stop-PkProgramTree does after a
+    # kill: a second KillTree fails only if Windows won't end it.
+    foreach ($p in $running) {
+        try { if ([PkChildProcessJob]::HasTree($p) -and -not [PkChildProcessJob]::KillTree($p)) { Write-PkKillTreeWarning -ProcessId $p.Id -Why $Why } } catch { }  # best effort, as above
+    }
     foreach ($job in $Jobs) { if ($job['KillTree']) { try { Stop-PkExitedJobTree -Job $job } catch { } } }  # best effort, as above
-    # The kills are done: the tree jobs' handles can go now, not at garbage
-    # collection (KillTree leaves them open, and these jobs aren't completed).
+    # The kills are done: release each tree job's handle now rather than at
+    # garbage collection, since KillTree leaves it open and these jobs won't
+    # reach Complete-PkProcess, which would release it.
     foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { try { [PkChildProcessJob]::ReleaseTree($job['Proc']) } catch { } } }  # nothing to report
 }
 
 function Get-PkJobTimeLimit {
-    # A dispatcher job's time limit in seconds: its own TimeoutSeconds key if it
-    # has one, else the default. 0 = no limit. Throws on a bad key. The batch
-    # and dispatcher check their -TimeoutSeconds by the same rule.
+    # A job's time limit in seconds: its TimeoutSeconds key, else the default; 0
+    # = none. Throws on a bad key, by the same rule as the engines'
+    # -TimeoutSeconds.
     param([hashtable]$Job, [double]$DefaultTimeoutSeconds = 0)
     $value = $Job['TimeoutSeconds']
     if ($null -eq $value) { return $DefaultTimeoutSeconds }
@@ -2102,9 +2023,8 @@ function Get-PkJobTimeLimit {
 }
 
 function Get-PkJobOutputLimit {
-    # A job's output cap in characters: its own MaxOutputChars key if it has
-    # one, else the default. 0 = no cap. Throws on a bad key, as
-    # Get-PkJobTimeLimit does for TimeoutSeconds.
+    # A job's output cap: its MaxOutputChars key, else the default; 0 = none.
+    # Throws on a bad key.
     param([hashtable]$Job, [int]$DefaultMaxOutputChars = 0)
     $value = $Job['MaxOutputChars']
     if ($null -eq $value) { return $DefaultMaxOutputChars }
@@ -2118,9 +2038,7 @@ function Get-PkJobOutputLimit {
 
 function Get-PkJobSwitch {
     # A job's own $true/$false key (InheritStdin, KillTreeOnExit), else the
-    # default: the engine's switch of the same name. Throws on anything else, as
-    # Get-PkJobTimeLimit does for TimeoutSeconds. Text is taken ('True', as a
-    # CSV gives it), but not a number.
+    # engine's switch. Text like 'True' is taken; a number isn't.
     param([hashtable]$Job, [string]$Key, [bool]$Default = $false)
     $value = $Job[$Key]
     if ($null -eq $value) { return $Default }
@@ -2130,42 +2048,32 @@ function Get-PkJobSwitch {
 }
 
 function Stop-PkTimedOutJob {
-    # Kills a dispatcher job's program tree once it passes its TimeLimit and
-    # sets TimedOut; the job is then finalized like any other. Only a .Proc
-    # that is a real Process is timed.
+    # Kills a dispatcher job's program tree once it passes its TimeLimit, and
+    # sets TimedOut. Only a real Process is timed.
     param([hashtable]$Job)
     $proc = $Job['Proc']
     $clock = $Job['Stopwatch']
     if ($proc -isnot [System.Diagnostics.Process] -or $clock -isnot [System.Diagnostics.Stopwatch]) { return }
     if ($proc.HasExited -or $clock.Elapsed.TotalSeconds -lt $Job['TimeLimit']) { return }
-    # Only flagged if this call did the killing: a program that exited on its
-    # own right at the deadline didn't time out. One try only: this runs every
-    # pass, and a program that can't be killed would start a taskkill each time.
+    # TimedOut only if this call killed it: one that exited right at the
+    # deadline didn't time out. TimeLimit is set to 0 first, so there's one
+    # attempt, not one per dispatcher pass.
     $Job['TimeLimit'] = 0
     $stopped = Stop-PkProgramTree -Process $proc
-    if ($stopped -eq 'Killed') {
+    if ($stopped -eq 'Killed' -or $stopped -eq 'Refused') {
         $Job['TimedOut'] = $true
+        if ($stopped -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $proc.Id -Why 'its time limit' }
     } elseif ($stopped -eq 'NotKilled' -or $stopped -eq 'Unknown') {
         Write-PkMessage ("ProcessDispatch: a job passed its time limit, but its program (process " + $proc.Id + ") couldn't be stopped. It holds its slot until it exits.") -Level Warn
     }
 }
 
 function Stop-PkProgramTree {
-    # Ends one program and, with -Leftovers, what it started, and says how
-    # that went. Every kill path for one program goes through here: the
-    # time-limit kill, -KillTreeOnExit (Stop-PkExitedJobTree, which the
-    # force-stop and Complete-PkProcess call too) and a failed start's
-    # rollback (Stop-PkFailedStartTree). The force-stop kills the running
-    # programs in one Stop-PkProcessTree call first, for one taskkill.
-    # A running program goes to Stop-PkProcessTree: its tree job, else
-    # taskkill /T. One that has exited can only be reached through its tree
-    # job, since taskkill /T finds children through their parent. Returns
-    # Killed (it was running, and this call ended it), NotKilled (it's still
-    # running), Unknown (its state can't be read: never started, or
-    # disposed), Exited (it had exited), or, with -Leftovers, NoTree or Refused
-    # when what it started may still be running: it had exited and has no
-    # tree job, or Windows wouldn't end its tree job. Otherwise -Leftovers
-    # has ended what it started too.
+    # Ends one program (Stop-PkProcessTree), checks its tree job after a kill,
+    # and with -Leftovers ends what an exited one left. Returns Killed,
+    # NotKilled, Unknown (state unreadable), Exited, or Refused / NoTree when
+    # what it started may still be running. The force-stop kills in one batch
+    # instead, and Stop-PkJobProcess repeats this post-kill check.
     param([Parameter(Mandatory)][System.Diagnostics.Process]$Process, [switch]$Leftovers)
     # A Process never started, or disposed, reads $null here (no throw): it
     # can't be read or killed by its handle. Its tree job still works.
@@ -2180,12 +2088,10 @@ function Stop-PkProgramTree {
     }
     $done = 'Exited'
     if ($killed) { $done = 'Killed' }
-    if (-not $Leftovers) { return $done }
-    # Through the tree job even after a kill: if Windows wouldn't end it,
-    # Stop-PkProcessTree's taskkill /T got the program but can miss what it
-    # started. A second KillTree ends an empty job, so it fails only then.
-    # Windows refusing has no fallback: taskkill /T finds children only
-    # through a parent that's still running.
+    if (-not $killed -and -not $Leftovers) { return $done }
+    # The tree job even after a kill: if Windows wouldn't end it, taskkill /T
+    # can miss an orphaned child. A second KillTree ends an empty job, so it
+    # fails only on a refusal, which has no fallback.
     if ([PkChildProcessJob]::HasTree($Process)) {
         if ([PkChildProcessJob]::KillTree($Process)) { return $done }
         return 'Refused'
@@ -2197,13 +2103,12 @@ function Stop-PkProgramTree {
 }
 
 function Stop-PkFailedStartTree {
-    # A failed start's rollback, when the program had started: Start-PkProcessCore
-    # when a reader can't start, the dispatcher when a -JobStarter throws
-    # after starting one. Ends it and what it started, running or not, lets
-    # go of its tree job and process handle, and returns '' or a sentence
-    # for the start's failure report on what may still be running.
+    # A failed start's rollback: ends the program and what it started, releases
+    # its tree job and handle, and returns '' or a sentence for the failure
+    # report on what may still be running.
     param([Parameter(Mandatory)][System.Diagnostics.Process]$Process)
-    # $null once disposed (a custom starter may have): no number then.
+    # Process.Id reads $null once the Process is disposed (a custom -JobStarter
+    # may have done that): the sentence then names no process.
     $id = $Process.Id
     $stopped = 'Exited'
     try { $stopped = Stop-PkProgramTree -Process $Process -Leftovers } catch { }   # best effort: the failed start is what's reported
@@ -2220,14 +2125,19 @@ function Stop-PkFailedStartTree {
     return ''
 }
 
+function Write-PkKillTreeWarning {
+    # A kill whose tree job Windows wouldn't end. Once per session, shared with
+    # -KillTreeOnExit's warning for the same refusal (Stop-PkExitedJobTree).
+    param([int]$ProcessId, [string]$Why)
+    if (-not [PkChildProcessJob]::ClaimKillTreeWarning()) { return }
+    Write-PkMessage ("[WARNING] Killing process " + $ProcessId + " (" + $Why + ") may have left what it started running: Windows wouldn't end the program's own Job Object. It still ends when PowerShell does. Shown once.") -Level Warn
+}
+
 function Stop-PkExitedJobTree {
-    # -KillTreeOnExit: once a job's program has exited, kills what it left
-    # running, through Stop-PkProgramTree. Does nothing while it runs, or for
-    # a .Proc that isn't a Process. A program without a tree job (Windows
-    # wouldn't give it one, the kit has no Job Object, or a custom starter
-    # started it) can't be reached: that warns, once per session, and so does
-    # a tree job Windows won't end. One try only: the dispatcher's poll runs
-    # this every pass.
+    # -KillTreeOnExit: once a job's program has exited, ends what it left
+    # running. No tree job, or one Windows won't end, warns once per session.
+    # KillTree is cleared first, so each job gets one attempt, though the
+    # dispatcher's poll calls this every pass.
     param([hashtable]$Job)
     $proc = $Job['Proc']
     if ($proc -isnot [System.Diagnostics.Process] -or $proc.HasExited -ne $true) { return }
@@ -2260,7 +2170,8 @@ function Wait-PkProcess {
     )
     # -1 would wait until the program exits, forever if it never does.
     if ($TimeoutMs -lt 0) { throw ("Wait-PkProcess: -TimeoutMs must be 0 or more (got " + $TimeoutMs + "). It's how long to wait, in milliseconds; 0 just checks.") }
-    # Same handle wrapping as Wait-PkRunningJob.
+    # A WaitHandle borrows the process handle, as in Wait-PkRunningJob; its own
+    # handle goes back before Dispose, so Dispose doesn't close the process's.
     $waitHandle = [System.Threading.ManualResetEvent]::new($false)
     $origHandle = $waitHandle.SafeWaitHandle
     $waitHandle.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($Process.Handle, $false)
@@ -2275,10 +2186,9 @@ function Wait-PkProcess {
 function Wait-PkRunningJob {
     # The dispatch loop's pause: until a running program exits, the token is
     # canceled, or TimeoutMs passes. Exited programs aren't waited on: a
-    # -JobPollCompleted can keep saying "not done" after the exit, and the
-    # signaled handle would spin a core. A job with no real process, or past
-    # the 63 handles WaitAny holds on an STA thread (one is the token), is only
-    # noticed when the time is up. Same handle wrapping as Wait-PkProcess.
+    # -JobPollCompleted that still says not done would leave a signaled handle
+    # that ends every wait at once. WaitAny takes 63 handles on an STA thread,
+    # so at most 62 programs plus the token.
     param(
         [System.Collections.Generic.List[hashtable]]$Jobs,
         [System.Threading.CancellationToken]$CancelToken,
@@ -2304,8 +2214,8 @@ function Wait-PkRunningJob {
             return
         }
     } catch {
-        # A process that can't be read or waited on (a starter's own, say) is
-        # the job's -JobPollCompleted to deal with; here it just means sleeping.
+        # A process that can't be waited on (one a custom -JobStarter made, say)
+        # is left to -JobPollCompleted; here it only means sleeping.
     } finally {
         for ($i = 0; $i -lt $origHandles.Count; $i++) {
             $waits[$i].SafeWaitHandle = $origHandles[$i]
@@ -2316,10 +2226,8 @@ function Wait-PkRunningJob {
 }
 
 function Get-PkProcessDuration {
-    # How long a program ran, from its start to its exit or kill, as a
-    # [TimeSpan]: not the time it waited for a slot, nor any wait for its
-    # output afterwards. $null if it isn't a Process (a custom starter's),
-    # hasn't exited, or was already disposed (Dispose loses the times).
+    # How long a program ran, start to exit or kill; $null if it isn't a
+    # Process, hasn't exited, or was disposed (Dispose loses the times).
     param($Process)
     if ($Process -isnot [System.Diagnostics.Process]) { return $null }
     try {
@@ -2363,37 +2271,31 @@ function Complete-PkProcess {
     param(
         [Parameter(Mandatory, Position = 0)]
         [hashtable]$Job,
-        # Invoke-PkProcessWithTimeout's, Invoke-PkProcessDispatch's and
-        # Invoke-PkProcessBatch's -StreamTimeoutMs default to the same 15000:
-        # keep the four in step.
+        # The same 15000 default as Invoke-PkProcessWithTimeout,
+        # Invoke-PkProcessDispatch and Invoke-PkProcessBatch: keep the four in
+        # step.
         [int]$StreamTimeoutMs = 15000,
         [switch]$Dispose
     )
-    # -1 would wait until the output closes, however long a leftover child
-    # holds it. Invoke-PkProcessWithTimeout checks it too, before starting its
-    # program.
+    # -1 would wait as long as a leftover child holds the output.
+    # Invoke-PkProcessWithTimeout checks it before starting its program.
     if ($StreamTimeoutMs -lt 0) {
         throw ("Complete-PkProcess: -StreamTimeoutMs must be 0 or more (got " + $StreamTimeoutMs + "). It's how long to wait for the output after the program exits, in milliseconds; 0 doesn't wait.")
     }
     $result = [ordered]@{ ExitCode = $null; Stdout = $null; Stderr = $null; StreamTimedOut = $false; StreamError = $null; Duration = $null
                           StdoutDroppedChars = [long]0; StderrDroppedChars = [long]0 }
-    # -KillTreeOnExit, set by Invoke-PkProcessWithTimeout and the dispatcher,
-    # whose default poll has done this already. Before the output wait, since
-    # that's what the leftovers hold up.
+    # -KillTreeOnExit before waiting for the output: what the program left
+    # running can hold its pipes open. The dispatcher's default poll may have
+    # done it already.
     if ($Job['KillTree']) { Stop-PkExitedJobTree -Job $Job }
-    # A custom starter's job may have no read tasks, and a read can fail.
-    # Neither throws: this runs inside JobFinalize, where a throw stops the
-    # whole dispatcher.
+    # A custom starter's job may have no read tasks, and a read can fail:
+    # neither throws, since a throw in -JobFinalize stops the dispatcher.
     $tasks = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
     if ($null -ne $Job['StdoutTask']) { $tasks.Add($Job['StdoutTask']) }
     if ($null -ne $Job['StderrTask']) { $tasks.Add($Job['StderrTask']) }
-    # The dispatcher's default poll waits for the output alongside the other
-    # jobs, timing it with OutputWait: only what's left of the wait here. The
-    # final pass after an abort's wait sets OutputWaitOver: at most 250 ms
-    # then, enough for a program that exited just before to have its output
-    # read to the end, short enough for a window close.
-    # OutputWaitMs is the dispatcher's -StreamTimeoutMs, set with OutputWait,
-    # and used when the caller passes none of its own.
+    # After the dispatcher's default poll, only what's left of the wait
+    # (OutputWait, OutputWaitMs). Once an abort's wait is over (OutputWaitOver),
+    # at most 250 ms.
     $limitMs = $StreamTimeoutMs
     if ($Job['OutputWait'] -is [System.Diagnostics.Stopwatch]) {
         if (-not $PSBoundParameters.ContainsKey('StreamTimeoutMs') -and $Job['OutputWaitMs'] -is [int]) { $limitMs = $Job['OutputWaitMs'] }
@@ -2408,29 +2310,27 @@ function Complete-PkProcess {
         } catch {
             $result.StreamError = [string]$_.Exception.Message
         }
-        # The failed read's own reason, rather than WaitAll's wrapper. Read
-        # from the tasks: WaitAll throws only once every task has finished,
-        # so it says nothing of a read that failed while the other stream was
-        # still held open.
+        # The failed read's own reason, read from each task: WaitAll throws only
+        # once both have finished.
         foreach ($task in $tasks) {
             if ($task.IsFaulted) { $result.StreamError = [string]$task.Exception.GetBaseException().Message; break }
         }
     }
-    # A stream still open at the timeout (a program the job's own started can
-    # hold it open) gives the text that arrived before it, each stream on its
-    # own; its read carries on in the background, dropping what arrives after
-    # (Snapshot keeps the text it returns).
+    # A stream still open at the timeout gives what arrived before it; its read
+    # goes on in the background, and Snapshot keeps the text it returns.
     $ranToCompletion = [System.Threading.Tasks.TaskStatus]::RanToCompletion
     foreach ($stream in 'Stdout', 'Stderr') {
         $task = $Job[$stream + 'Task']
         if ($null -eq $task) { continue }
         if ($task.Status -eq $ranToCompletion) { $result[$stream] = $task.Result }
         elseif (-not $task.IsCompleted -and $task -is [PkStreamReadTask]) { $result[$stream] = $task.Snapshot() }
-        # After the text is taken, which fixes the count.
+        # Read DroppedChars after taking the text: the count is fixed once the
+        # text is.
         if ($task -is [PkStreamReadTask]) { $result[$stream + 'DroppedChars'] = $task.DroppedChars }
     }
     $result.ExitCode = $Job['Proc'].ExitCode
-    # The program's end, not the output's: before Dispose, which loses it.
+    # The program's run time, not the output's: read before Dispose, which loses
+    # the process times.
     $result.Duration = Get-PkProcessDuration -Process $Job['Proc']
     # The program has exited: its tree job's handle can go. Anything it left
     # running stays in the kit's job.
@@ -2486,9 +2386,8 @@ function Invoke-PkProcessWithTimeout {
         [string]$FilePath,
         $Arguments = "",
         [int]$TimeoutMs = 60000,
-        # Complete-PkProcess's, Invoke-PkProcessDispatch's and
-        # Invoke-PkProcessBatch's -StreamTimeoutMs default to the same 15000:
-        # keep the four in step.
+        # The same 15000 default as Complete-PkProcess, Invoke-PkProcessDispatch
+        # and Invoke-PkProcessBatch: keep the four in step.
         [int]$StreamTimeoutMs = 15000,
         [string]$WorkingDirectory = "",
         $OutputEncoding = $null,
@@ -2521,22 +2420,23 @@ function Invoke-PkProcessWithTimeout {
             if (-not $exited -and -not $IgnoreAbort -and ((Test-PkAbortSignal) -or (Test-PkCancelRequested))) { $stopWhy = "was stopped because the run is being aborted"; break }
         }
         if (-not $exited) {
-            try { $null = Stop-PkProgramTree -Process $job['Proc'] } catch { }   # best effort - the throw below still reports why
-            # Let the output reads finish (the kill closes their pipes) before
-            # the process is disposed under them. Bounded; a read error doesn't
-            # matter here.
-            try { $null = [System.Threading.Tasks.Task]::WaitAll(@($job['StdoutTask'], $job['StderrTask']), 500) } catch { }
+            $stopped = 'Killed'
+            try { $stopped = Stop-PkProgramTree -Process $job['Proc'] } catch { }   # best effort - the throw below still reports why
+            if ($stopped -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $job['Proc'].Id -Why $(if ($remainingMs -le 0) { 'its time limit' } else { 'an abort' }) }
+            # Let the reads finish (the kill closes their pipes) before the
+            # process is disposed. Bounded.
+            try { $null = [System.Threading.Tasks.Task]::WaitAll(@($job['StdoutTask'], $job['StderrTask']), 500) } catch { }   # a read error doesn't matter: the throw below reports the kill
+            if ($stopped -eq 'NotKilled' -or $stopped -eq 'Unknown') { throw ("'" + $FilePath + "' " + $stopWhy + ", and couldn't be killed: process " + $job['Proc'].Id + " may still be running") }
             throw ("'" + $FilePath + "' " + $stopWhy + " - killed")
         }
         return Complete-PkProcess -Job $job -StreamTimeoutMs $StreamTimeoutMs
     } finally {
-        # The force-stop's steps, before the process object goes: the program
-        # if it's still running (only when PowerShell is stopping the script,
-        # which skips catch blocks, not finally ones), what it left if it
-        # exited before Complete-PkProcess with -KillTreeOnExit, and its tree
-        # job's handle (a kill leaves it open).
+        # Before the Process is disposed: kill the program if it's still running
+        # (only when PowerShell is stopping the script, which skips catch
+        # blocks), end -KillTreeOnExit's leftovers, and release the tree job's
+        # handle.
         $stopJobs = [System.Collections.Generic.List[hashtable]]::new(); $stopJobs.Add($job)
-        Stop-PkJobProcess -Jobs $stopJobs
+        Stop-PkJobProcess -Jobs $stopJobs -Why 'a stopped script'
         $job['Proc'].Dispose()
     }
 }
@@ -2658,17 +2558,19 @@ function Invoke-PkProcessDispatch {
         [int]$MaxQueueAhead = 3,
         [scriptblock]$GroupReleaseCheck = $null,
         [double]$TimeoutSeconds = 0,
-        # Complete-PkProcess's, Invoke-PkProcessWithTimeout's and
-        # Invoke-PkProcessBatch's -StreamTimeoutMs default to the same 15000:
-        # keep the four in step.
+        # The same 15000 default as Complete-PkProcess,
+        # Invoke-PkProcessWithTimeout and Invoke-PkProcessBatch: keep the four
+        # in step.
         [int]$StreamTimeoutMs = 15000,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin,
         [switch]$KillTreeOnExit
     )
-    # pk-prefixed, parameters included: inside a worker runspace the kit isn't
-    # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Add-PkDispatchGroupJob, Invoke-PkProcessDispatchCore, Invoke-PkProcessBatch.
+    # Variables are pk-prefixed, parameters included: in a worker the kit is
+    # plain copied functions, not a module, so a callback without
+    # .GetNewClosure() can read this function's variables by name. The same in
+    # Add-PkDispatchGroupJob, Invoke-PkProcessDispatchCore and
+    # Invoke-PkProcessBatch.
     $pkGroupProvider = $GroupProvider
     $pkJobBuilder = $JobBuilder
     $pkJobStarter = $JobStarter
@@ -2698,12 +2600,9 @@ function Invoke-PkProcessDispatch {
         $pkMaxConcurrent = $pkMaxConcurrentInt
     }
     if ($pkMaxQueueAhead -lt 1) { throw "Invoke-PkProcessDispatch: -MaxQueueAhead must be at least 1." }
-    # Invoke-PkProcessBatch makes the same -MaxConcurrent, -TimeoutSeconds,
-    # -AbortTimeoutSeconds, -StreamTimeoutMs and -MaxOutputChars checks, so its
-    # errors name the batch: keep the two in step. Start-PkProcess and
-    # Invoke-PkProcessWithTimeout check -MaxOutputChars the same way. NaN and
-    # +Infinity pass a `-lt 0` test and would mean no limit. A job's own
-    # TimeoutSeconds key follows the same rule (Get-PkJobTimeLimit).
+    # The same checks as Invoke-PkProcessBatch's (keep the two in step), and
+    # -MaxOutputChars as Start-PkProcess's. NaN and +Infinity pass `-lt 0` and
+    # would mean no limit.
     if ([double]::IsNaN($pkTimeoutSeconds) -or [double]::IsInfinity($pkTimeoutSeconds) -or $pkTimeoutSeconds -lt 0) {
         throw ("Invoke-PkProcessDispatch: -TimeoutSeconds must be a number of seconds, 0 (no limit) or more (got " + $pkTimeoutSeconds + ").")
     }
@@ -2722,8 +2621,8 @@ function Invoke-PkProcessDispatch {
         $pkJobStarter = {
             param($pkJob)
             $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobOutputLimit -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
-            # Start-PkProcessCore's four keys; the batch's starter copies them
-            # too: a new key goes in all three.
+            # Start-PkProcessCore's four keys; Invoke-PkProcessBatch's starter
+            # copies them too: a new key goes in all three places.
             $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
             $pkJob['Stopwatch'] = $pkStarted.Stopwatch
             return $pkJob
@@ -2734,18 +2633,11 @@ function Invoke-PkProcessDispatch {
     if ($null -eq $pkJobPollCompleted) {
         # The closure below can't see the module's private functions.
         $pkStopExitedJobTree = ${function:Stop-PkExitedJobTree}
-        # Done once the program has exited and its output has been read, so
-        # Complete-PkProcess in -JobFinalize has nothing to wait for: waiting
-        # there would stall the whole loop. A job whose output a leftover
-        # program holds open keeps its slot until the reads end or
-        # -StreamTimeoutMs passes, timed by OutputWait. The limit goes on the
-        # job as OutputWaitMs, so a Complete-PkProcess given no -StreamTimeoutMs
-        # of its own waits only what's left of it (nothing). After an abort's
-        # wait the final pass sets OutputWaitOver: it takes what has arrived.
-        # KillTree (-KillTreeOnExit) kills what the program left running first,
-        # so nothing is left to hold the output.
-        # A closure, so it carries this call's $pkStreamTimeoutMs itself
-        # rather than finding it by dynamic scope.
+        # Done once the program has exited and its output is read, so
+        # Complete-PkProcess in -JobFinalize doesn't stall the loop. If
+        # something the program left running holds the output open, the job
+        # keeps its slot up to -StreamTimeoutMs (timed by its OutputWait and
+        # OutputWaitMs keys).
         $pkJobPollCompleted = {
             param($pkJob)
             if (-not $pkJob['Proc'].HasExited) { return $false }
@@ -2772,9 +2664,8 @@ function Invoke-PkProcessDispatch {
             $pkCancelToken = $pkOwnCts.Token
         }
     } else {
-        # Nothing cancels the caller's token on Ctrl+C, so run on a linked
-        # source an abort does cancel. In a worker it also follows the run's
-        # token.
+        # Nothing cancels the caller's token on Ctrl+C: run on a linked source
+        # an abort does cancel (and, in a worker, the run's token).
         $pkLinkTokens = [System.Collections.Generic.List[System.Threading.CancellationToken]]::new()
         $pkLinkTokens.Add($pkCancelToken)
         if ($null -ne $global:PkCancelToken) { $pkLinkTokens.Add($global:PkCancelToken) }
@@ -2799,11 +2690,9 @@ function Invoke-PkProcessDispatch {
 }
 
 function Add-PkDispatchGroupJob {
-    # Builds one group's jobs, tags them with the group and queues them;
-    # returns how many. Its own function so the group's job list dies with
-    # this call: in the dispatch loop's frame it kept every finished job's
-    # output alive for the whole run, and nulling the variables there didn't
-    # release it.
+    # Builds one group's jobs, tags and queues them; returns how many. A
+    # function of its own so the job list goes with the call instead of keeping
+    # finished jobs' output alive in the loop's frame.
     param(
         [Parameter(Mandatory)][scriptblock]$JobBuilder,
         $GroupInfo,
@@ -2811,9 +2700,11 @@ function Add-PkDispatchGroupJob {
         [Parameter(Mandatory)][System.Collections.Generic.Queue[hashtable]]$Pending,
         [hashtable]$CallbackContext
     )
-    # pk-prefixed, parameters included: inside a worker runspace the kit isn't
-    # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Invoke-PkProcessDispatch, Invoke-PkProcessDispatchCore, Invoke-PkProcessBatch.
+    # Variables are pk-prefixed, parameters included: in a worker the kit is
+    # plain copied functions, not a module, so a callback without
+    # .GetNewClosure() can read this function's variables by name. The same in
+    # Invoke-PkProcessDispatch, Invoke-PkProcessDispatchCore and
+    # Invoke-PkProcessBatch.
     $pkJobBuilder = $JobBuilder
     $pkGroupInfo = $GroupInfo
     $pkGroupKey = $GroupKey
@@ -2821,7 +2712,7 @@ function Add-PkDispatchGroupJob {
     $pkCallbackContext = $CallbackContext
     Remove-Variable -Name JobBuilder, GroupInfo, GroupKey, Pending, CallbackContext -Scope Local
     $pkRawJobs = Invoke-PkCallback -PkCallback $pkJobBuilder -PkArgs @(,$pkGroupInfo) -PkName '-JobBuilder' -PkContext $pkCallbackContext
-    # Assigned in each branch, not `$x = if ... else ...`: captured that way,
+    # Assigned in each branch, not as `$x = if ... else ...`: captured that way,
     # a single hashtable is enumerated into its key/value pairs.
     if ($null -eq $pkRawJobs) { $pkRawJobList = @() } else { $pkRawJobList = @($pkRawJobs) }
     # Keep only real job hashtables: a builder that lets a stray
@@ -2859,9 +2750,11 @@ function Invoke-PkProcessDispatchCore {
         [double]$TimeoutSeconds = 0,
         [bool]$KillTreeOnExit = $false
     )
-    # pk-prefixed, parameters included: inside a worker runspace the kit isn't
-    # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Add-PkDispatchGroupJob, Invoke-PkProcessDispatch, Invoke-PkProcessBatch.
+    # Variables are pk-prefixed, parameters included: in a worker the kit is
+    # plain copied functions, not a module, so a callback without
+    # .GetNewClosure() can read this function's variables by name. The same in
+    # Add-PkDispatchGroupJob, Invoke-PkProcessDispatch and
+    # Invoke-PkProcessBatch.
     $pkGroupProvider = $GroupProvider
     $pkJobBuilder = $JobBuilder
     $pkJobStarter = $JobStarter
@@ -2901,9 +2794,8 @@ function Invoke-PkProcessDispatchCore {
     # The job -JobStarter is working on: not in $pkRunning yet, but it may
     # already have a program and a shared slot.
     $pkStarting = $null
-    # The job -JobFinalize is working on. It has finished, so if -JobFinalize
-    # throws, the teardown skips -JobAbortCleanup for it (that's for jobs it
-    # kills) and only gives back its slot.
+    # The job -JobFinalize is on: if it throws, the teardown gives back the slot
+    # but skips -JobAbortCleanup, which is for jobs it kills.
     $pkFinalizing = $null
     # Invoke-PkCallback's -PkContext: callbacks that used continue/break are
     # warned about once each, under this prefix.
@@ -2911,19 +2803,17 @@ function Invoke-PkProcessDispatchCore {
     # -GroupProvider outputting several values in one call is warned about
     # once per run.
     $pkProviderWarned = $false
-    # Teardown is in a finally, guarded by this flag: when PowerShell stops
-    # the script (Ctrl+C outside Invoke-PkRun, the runspace engine
-    # force-stopping a worker), catch blocks are skipped.
+    # The teardown is in a finally, since a stop (Ctrl+C outside Invoke-PkRun, a
+    # force-stopped worker) skips catch blocks; this flag says the loop ended
+    # normally, so the finally has nothing to tear down.
     $pkLoopDone = $false
     try {
     while ((-not $pkCancelToken.IsCancellationRequested) -and `
            (-not $pkProviderExhausted -or $pkActiveGroupCount -gt 0 -or $pkPending.Count -gt 0 -or $pkRunning.Count -gt 0)) {
 
-        # An abort only raises a flag; Test-PkAbortSignal is what cancels the
-        # token. Checked first, so an abort raised since the last pass (by
-        # -JobFinalize, -GroupCompleteCallback, Ctrl+C during the wait) asks
-        # -GroupProvider for nothing more. The flag read is cheaper than a
-        # function call.
+        # The abort flag, before asking for more: an abort raises it, and
+        # Test-PkAbortSignal cancels the token. A field read is cheaper than the
+        # call.
         if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
 
         for ($pkH = $pkHeldGroups.Count - 1; $pkH -ge 0; $pkH--) {
@@ -2937,21 +2827,17 @@ function Invoke-PkProcessDispatchCore {
             }
         }
 
-        # The abort flag per group too, so an abort raised by -GroupProvider,
-        # -JobBuilder, -GroupReleaseCheck or -GroupCompleteCallback asks for
-        # no more groups on this pass.
+        # The flag per group too, so an abort from a group callback asks for no
+        # more groups this pass.
         while ((-not $pkProviderExhausted) -and $pkActiveGroupCount -lt $pkMaxQueueAhead -and (-not $pkCancelToken.IsCancellationRequested) -and (-not [PkConsoleCtrl]::AbortRequested)) {
             # Invoke-PkCallback inlined, to count the values the provider
-            # output. Collected by plain assignment, `return ,@('a', 'b')` (one
-            # value, a list) and two values output separately are the same
-            # array, and only the second is a mistake. @() keeps one value per
-            # element, each as it was output (a ForEach-Object or a .NET
-            # collection's Add() would change a value's PSObject wrapper).
+            # outputs: @() collects each one as output, and `return ,@('a',
+            # 'b')` counts as one value.
             $pkCbDone = $false
             $pkProvided = @(do { & $pkGroupProvider; $pkCbDone = $true } while ($false))
             if (-not $pkCbDone) { Write-PkCallbackLoopWarning -PkName '-GroupProvider' -PkContext $pkCallbackContext }
-            # The group is what assignment gives: one value as itself, several
-            # as one array (unchanged; it only gets a warning now).
+            # One value is the group itself; several become one array, the
+            # group, with a warning once per run.
             $pkGroupInfo = $null
             if ($pkProvided.Count -eq 1) { $pkGroupInfo = $pkProvided[0] }
             elseif ($pkProvided.Count -gt 1) {
@@ -2962,12 +2848,9 @@ function Invoke-PkProcessDispatchCore {
                     Write-PkMessage ("ProcessDispatch: -GroupProvider output " + $pkProvided.Count + " values in one call, taken together as one group. Output one value per call: `$null = ... discards a value you don't want (an ArrayList.Add index), and return ,`$list returns a list as one group. Shown once per run.") -Level Warn
                 }
             }
-            # A value the provider leaks before `return $null` (an ArrayList.Add
-            # index) arrives as @(<index>, $null). Taken as one more group, the
-            # dispatcher would ask again forever, so output ending in $null is
-            # the end. A list can't be told apart from that (wrapped or not, a
-            # list reaches here as the same array), so a list group can't end
-            # in $null.
+            # Output ending in $null is the end: a leaked value before `return
+            # $null` arrives as @(<index>, $null), and asking again would never
+            # stop. So a list group can't end in $null.
             if ($pkGroupInfo -is [object[]] -and $pkGroupInfo.Count -gt 0 -and $null -eq $pkGroupInfo[-1]) {
                 Write-PkMessage ("ProcessDispatch: -GroupProvider output " + ($pkGroupInfo.Count - 1) + " other value(s) along with `$null, taken as no more groups. Output only the group, or `$null alone to end (`$null = ... discards a value you don't want).") -Level Warn
                 $pkGroupInfo = $null
@@ -3000,26 +2883,25 @@ function Invoke-PkProcessDispatchCore {
             if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
         }
 
-        # The abort flag per job too, so a Ctrl+C or a -JobStarter's abort
-        # starts no more on this pass; before the shared budget's Wait(0),
-        # which would take a slot.
+        # The flag per job too, so a Ctrl+C or a -JobStarter's abort starts no
+        # more this pass; before the shared budget's Wait(0), which takes a
+        # slot.
         while ($pkPending.Count -gt 0 -and (-not $pkCancelToken.IsCancellationRequested) -and (-not [PkConsoleCtrl]::AbortRequested) -and `
                $(if ($pkIsSharedBudget) { $pkMaxConcurrent.Wait(0) } else { $pkRunning.Count -lt $pkMaxConcurrent })) {
             $pkJob = $pkPending.Dequeue()
             try {
-                # The running job is always the caller's own object: a starter
-                # that forgets to return it, or leaks other output, would
-                # otherwise leave something un-pollable running. A different
-                # hashtable it outputs (a bare Start-PkProcess result) has its
-                # fields folded in. A job JobFinalize re-queued still carries
-                # its old, disposed process: cleared first.
+                # The running job is always the caller's own object; a hashtable
+                # the starter outputs has its fields folded in. A re-queued job
+                # still has its disposed process: cleared first.
                 if ($pkJob['SlotReleased']) {
                     $pkJob['Proc'] = $null; $pkJob['StdoutTask'] = $null; $pkJob['StderrTask'] = $null; $pkJob['Stopwatch'] = $null
                     $pkJob['OutputWait'] = $null; $pkJob['OutputWaitOver'] = $null; $pkJob['OutputWaitMs'] = $null
                 }
                 $pkJob['SlotReleased'] = $false
                 $pkStarting = $pkJob
-                # Before starting, so a bad key never leaves a program running.
+                # The job's own TimeoutSeconds and KillTreeOnExit keys are
+                # checked before the start, so a bad one never leaves a program
+                # running.
                 $pkStartFailureText = "ProcessDispatch: a job couldn't start: "
                 $pkJob['TimeLimit'] = Get-PkJobTimeLimit -Job $pkJob -DefaultTimeoutSeconds $pkTimeoutSeconds
                 # The null test saves the call, which runs per job.
@@ -3043,16 +2925,15 @@ function Invoke-PkProcessDispatchCore {
                 $pkRunning.Add($pkJob)
                 $pkStarting = $null
             } catch {
-                # Release before reporting: this job isn't in $pkRunning, so if
-                # reporting threw, nothing would release its slot. A program the
-                # starter started before throwing is killed first: nothing else
-                # tracks it. $pkStarting is cleared before the release, so the
-                # teardown can't release the slot again.
+                # Release before reporting, since this job isn't in $pkRunning;
+                # its program, if started, is killed first. $pkStarting is
+                # cleared first, so the teardown can't release the slot again.
                 $pkTreeNote = ''
                 if ($pkJob['Proc'] -is [System.Diagnostics.Process]) { $pkTreeNote = Stop-PkFailedStartTree -Process $pkJob['Proc'] }
                 $pkStarting = $null
                 if ($pkIsSharedBudget) { $null = $pkMaxConcurrent.Release() }
-                # The batch sets this key on its own jobs: it reports start failures itself.
+                # Invoke-PkProcessBatch sets StartFailureReported on its jobs
+                # and reports their start failures itself.
                 if (-not $pkJob['StartFailureReported']) {
                     $pkFailure = $pkStartFailureText + $_
                     if ($pkTreeNote) { $pkFailure = $pkFailure.TrimEnd().TrimEnd('.') + '. ' + $pkTreeNote }
@@ -3076,8 +2957,8 @@ function Invoke-PkProcessDispatchCore {
         }
 
         # ---- BLOCK: main dispatch loop's poll pass ----
-        # Same poll/finalize/completion sequence as the graceful-wait loop
-        # and the mandatory final pass below - keep all three in sync.
+        # The same as the graceful-wait loop and the final pass below: keep all
+        # three in sync.
         $pkStillRunning = [System.Collections.Generic.List[hashtable]]::new()
         foreach ($pkJob in $pkRunning) {
             if ($pkJob['TimeLimit'] -gt 0) { Stop-PkTimedOutJob -Job $pkJob }
@@ -3094,15 +2975,13 @@ function Invoke-PkProcessDispatchCore {
                 $null = do { & $pkJobFinalize $pkJob $pkPending; $pkCbDone = $true } while ($false)
                 $pkFinalizing = $null
                 if (-not $pkCbDone) { Write-PkCallbackLoopWarning -PkName '-JobFinalize' -PkContext $pkCallbackContext }
-                # Marked done first: a stop landing after the Release or the
-                # Dispose would otherwise have the teardown release the slot a
-                # second time and treat the disposed job as still running.
+                # Marked done first: a stop after the Release or Dispose would
+                # otherwise release the slot again.
                 $pkJob['SlotReleased'] = $true
                 if ($pkIsSharedBudget) { $null = $pkMaxConcurrent.Release() }
                 try { if ($pkJob['Proc']) { $pkJob['Proc'].Dispose() } } catch { }   # a failed Dispose can't affect the result already taken
-                # Whatever JobFinalize queued (a retry, follow-ups) joins its group
-                # here, read off the queue rather than a returned flag. Only when the
-                # queue grew: walking it for every job is slow on a large batch.
+                # What JobFinalize queued joins its group here; only when the
+                # queue grew, since walking it is slow.
                 if ($pkPending.Count -gt $pkPendingBefore) {
                     $pkQueuedIndex = 0
                     foreach ($pkQueued in $pkPending) {
@@ -3132,10 +3011,10 @@ function Invoke-PkProcessDispatchCore {
                 $pkStillRunning.Add($pkJob)
             }
         }
-        # A finished job freed a slot: refill it right away. Not on a shared
-        # budget, where a sibling dispatcher only looks every 50 ms and
-        # refilling at once starved it. The 50 ms cap is how soon an abort or a
-        # sibling's released slot is noticed: neither wakes the wait.
+        # A freed slot is refilled at once, except with a shared budget (a
+        # SemaphoreSlim other dispatchers also use), where they look every 50 ms
+        # and refilling at once would starve them. The 50 ms cap is how soon an
+        # abort or another dispatcher's freed slot is noticed.
         $pkAnyFinished = ($pkStillRunning.Count -lt $pkRunning.Count)
         $pkRunning = $pkStillRunning
 
@@ -3164,9 +3043,8 @@ function Invoke-PkProcessDispatchCore {
                     $pkJob['SlotReleased'] = $true   # first: see the main poll pass
                     if ($pkIsSharedBudget) { $null = $pkMaxConcurrent.Release() }
                     try { if ($pkJob['Proc']) { $pkJob['Proc'].Dispose() } } catch { }   # a failed Dispose can't affect the result already taken
-                    # Whatever JobFinalize queued (a retry, follow-ups) joins its group
-                    # here, read off the queue rather than a returned flag. Only when the
-                    # queue grew: walking it for every job is slow on a large batch.
+                    # What JobFinalize queued joins its group here; only when
+                    # the queue grew, since walking it is slow.
                     if ($pkPending.Count -gt $pkPendingBefore) {
                         $pkQueuedIndex = 0
                         foreach ($pkQueued in $pkPending) {
@@ -3200,16 +3078,11 @@ function Invoke-PkProcessDispatchCore {
             if ($pkRunning.Count -gt 0) { [System.Threading.Thread]::Sleep(250) }
         }
 
-        # ---- BLOCK: final pass ----
-        # A window close can end the loop above before any poll, and a job can
-        # finish just before the deadline: a finished job mustn't count as
-        # force-stopped. Keep in sync with the two blocks above, minus the time
-        # limit (whatever is left is force-stopped just below).
+        # A finished job mustn't count as force-stopped. The same steps as the
+        # two blocks above, without the time-limit check.
         if ($pkRunning.Count -gt 0) {
-            # The wait is over: a job whose program has finished, and that is
-            # only waiting for its output, takes what has arrived (the default
-            # poll and Complete-PkProcess read this) rather than being
-            # force-stopped.
+            # The wait is over: a job only waiting for its output takes what has
+            # arrived instead of being force-stopped.
             foreach ($pkJob in $pkRunning) { $pkJob['OutputWaitOver'] = $true }
             $pkStillWaiting = [System.Collections.Generic.List[hashtable]]::new()
             foreach ($pkJob in $pkRunning) {
@@ -3227,9 +3100,8 @@ function Invoke-PkProcessDispatchCore {
                     $pkJob['SlotReleased'] = $true   # first: see the main poll pass
                     if ($pkIsSharedBudget) { $null = $pkMaxConcurrent.Release() }
                     try { if ($pkJob['Proc']) { $pkJob['Proc'].Dispose() } } catch { }   # a failed Dispose can't affect the result already taken
-                    # Whatever JobFinalize queued (a retry, follow-ups) joins its group
-                    # here, read off the queue rather than a returned flag. Only when the
-                    # queue grew: walking it for every job is slow on a large batch.
+                    # What JobFinalize queued joins its group here; only when
+                    # the queue grew, since walking it is slow.
                     if ($pkPending.Count -gt $pkPendingBefore) {
                         $pkQueuedIndex = 0
                         foreach ($pkQueued in $pkPending) {
@@ -3279,11 +3151,9 @@ function Invoke-PkProcessDispatchCore {
     $pkLoopDone = $true
     } finally {
         if (-not $pkLoopDone) {
-            # Best-effort teardown after an error or a stop (an error carries
-            # on up by itself). Jobs with SlotReleased set are already done:
-            # their slot is released and their process disposed, or both are
-            # about to be. Same per-job steps as the force-stop above; keep the
-            # two in step.
+            # Best-effort teardown after an error or a stop. Jobs with
+            # SlotReleased are done already. The same per-job steps as the
+            # force-stop above: keep the two in step.
             $pkTearDown = [System.Collections.Generic.List[hashtable]]::new()
             foreach ($pkJob in $pkRunning) { if (-not $pkJob['SlotReleased']) { $pkTearDown.Add($pkJob) } }
             if ($null -ne $pkStarting -and -not $pkTearDown.Contains($pkStarting)) { $pkTearDown.Add($pkStarting) }
@@ -3300,9 +3170,8 @@ function Invoke-PkProcessDispatchCore {
         }
     }
 
-    # Jobs still pending here were never started (only reachable via
-    # cancellation). Clean them up and count them off, or their group could
-    # never be reported.
+    # Jobs never started (cancellation only): clean them up and count them off,
+    # or their group is never reported.
     if ($pkPending.Count -gt 0) {
         foreach ($pkJob in $pkPending) {
             try { $null = Invoke-PkCallback -PkCallback $pkJobAbortCleanup -PkArgs @(,$pkJob) -PkName '-JobAbortCleanup' -PkContext $pkCallbackContext } catch { }   # one job's failed cleanup mustn't skip the others'
@@ -3315,9 +3184,9 @@ function Invoke-PkProcessDispatchCore {
     $pkDispatchResult.Aborted = $pkCancelToken.IsCancellationRequested
     foreach ($pkState in $pkGroupStates.Values) {
         if (-not $pkState.Completed) {
-            # An aborted group still gets its callback: it's where the caller
-            # credits the jobs that did finish. Swallowed, so one failing
-            # callback doesn't cost the other groups their results.
+            # An aborted group still gets -GroupCompleteCallback, where the
+            # caller can count the jobs that finished. A throw there is
+            # swallowed, so the other groups still get theirs.
             try { $null = Invoke-PkCallback -PkCallback $pkGroupCompleteCallback -PkArgs @(,$pkState.GroupInfo) -PkName '-GroupCompleteCallback' -PkContext $pkCallbackContext } catch { }
             $pkState.Completed = $true
             $pkGroupResults.Add([pscustomobject][ordered]@{ GroupInfo = $pkState.GroupInfo; Completed = $false; Aborted = $true })
@@ -3328,10 +3197,9 @@ function Invoke-PkProcessDispatchCore {
 }
 
 function New-PkBatchResult {
-    # One Invoke-PkProcessBatch result, the same shape however the command
-    # ended: ran (-Completed is Complete-PkProcess's object), couldn't start
-    # (-StartError), or stopped by an abort (-Aborted; -Process is its program,
-    # if it was started, for how long it ran).
+    # One batch result, the same shape however the command ended: ran
+    # (-Completed), couldn't start (-StartError) or was stopped by an abort
+    # (-Aborted, with -Process for its run time).
     param(
         [hashtable]$Command,
         $Completed = $null,
@@ -3355,16 +3223,19 @@ function New-PkBatchResult {
 }
 
 function Get-PkStartFailureCause {
-    # Why a command couldn't start, for telling repeats apart: Windows' own text
-    # for the error code where there is one, because on 7 the exception's text
-    # for one failure differs by working directory.
+    # Why a command couldn't start, for telling repeats apart: Windows' text for
+    # the error code, since on 7 the exception's text varies by working
+    # directory.
     param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$StartError)
+    $innermost = $StartError.Exception
     for ($e = $StartError.Exception; $null -ne $e; $e = $e.InnerException) {
         if ($e -is [System.ComponentModel.Win32Exception]) {
             return [System.ComponentModel.Win32Exception]::new($e.NativeErrorCode).Message.TrimEnd('.')
         }
+        $innermost = $e
     }
-    return [string]$StartError
+    # The innermost message: an outer one can name the process.
+    return $innermost.Message
 }
 
 function Invoke-PkProcessBatch {
@@ -3433,17 +3304,19 @@ function Invoke-PkProcessBatch {
         [int]$AbortTimeoutSeconds = 60,
         [double]$TimeoutSeconds = 0,
         $OutputEncoding = $null,
-        # Complete-PkProcess's, Invoke-PkProcessWithTimeout's and
-        # Invoke-PkProcessDispatch's -StreamTimeoutMs default to the same
-        # 15000: keep the four in step.
+        # The same 15000 default as Complete-PkProcess,
+        # Invoke-PkProcessWithTimeout and Invoke-PkProcessDispatch: keep the
+        # four in step.
         [int]$StreamTimeoutMs = 15000,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin,
         [switch]$KillTreeOnExit
     )
-    # pk-prefixed, parameters included: inside a worker runspace the kit isn't
-    # a module, so a callback without .GetNewClosure() sees this frame's
-    # variables. Same in Add-PkDispatchGroupJob, Invoke-PkProcessDispatch, Invoke-PkProcessDispatchCore.
+    # Variables are pk-prefixed, parameters included: in a worker the kit is
+    # plain copied functions, not a module, so a callback without
+    # .GetNewClosure() can read this function's variables by name. The same in
+    # Add-PkDispatchGroupJob, Invoke-PkProcessDispatch and
+    # Invoke-PkProcessDispatchCore.
     $pkCommands = $Commands
     $pkMaxConcurrent = $MaxConcurrent
     $pkOnComplete = $OnComplete
@@ -3458,9 +3331,8 @@ function Invoke-PkProcessBatch {
 
     # Checked once here, so a bad name fails the call instead of every command.
     $null = Resolve-PkEncoding -Encoding $pkOutputEncoding
-    # Invoke-PkProcessDispatch makes the same five checks; these name the
-    # batch. Keep the two in step. Get-PkJobTimeLimit checks a job's own
-    # TimeoutSeconds key by the same rule.
+    # The same checks as Invoke-PkProcessDispatch's, naming the batch: keep the
+    # two in step.
     if ($pkMaxConcurrent -lt 1) { throw ("Invoke-PkProcessBatch: -MaxConcurrent must be at least 1 (got " + $pkMaxConcurrent + ").") }
     if ([double]::IsNaN($pkTimeoutSeconds) -or [double]::IsInfinity($pkTimeoutSeconds) -or $pkTimeoutSeconds -lt 0) {
         throw ("Invoke-PkProcessBatch: -TimeoutSeconds must be a number of seconds, 0 (no limit) or more (got " + $pkTimeoutSeconds + ").")
@@ -3477,9 +3349,9 @@ function Invoke-PkProcessBatch {
 
     $pkResults = [System.Collections.Generic.List[object]]::new()
     $pkState   = @{ Given = $false }
-    # The closures below can't see the module's functions (a .GetNewClosure()
-    # block only sees global ones), so take these along: the public ones too,
-    # which aren't global when the kit is loaded for one module only.
+    # A .GetNewClosure() block can only call global functions, and the kit's
+    # aren't global when it's imported into another module, so the closures take
+    # these along, public ones included.
     $pkNewBatchResult = ${function:New-PkBatchResult}
     $pkStartProcessCore = ${function:Start-PkProcessCore}
     $pkGetJobTimeLimit = ${function:Get-PkJobTimeLimit}
@@ -3548,8 +3420,8 @@ function Invoke-PkProcessBatch {
             & $pkReportStartFailure $pkJob['Command'] $_
             throw
         }
-        # Start-PkProcessCore's four keys; the dispatcher's default starter
-        # copies them too: a new key goes in all three.
+        # Start-PkProcessCore's four keys; Invoke-PkProcessDispatch's default
+        # starter copies them too: a new key goes in all three places.
         $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
         $pkJob['Stopwatch'] = $pkStarted.Stopwatch
         return $pkJob
@@ -3609,13 +3481,12 @@ function Get-PkWorkerSafeFunctionName {
     return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArgumentList', 'Stop-PkJobProcess', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
              'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJob', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
              'Invoke-PkProcessDispatch', 'Invoke-PkProcessDispatchCore', 'Invoke-PkProcessBatch',
-             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'Stop-PkProgramTree', 'Stop-PkFailedStartTree', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
+             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'Stop-PkProgramTree', 'Stop-PkFailedStartTree', 'Write-PkKillTreeWarning', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
 }
 
 function Get-PkHandlerParamCount {
-    # How many parameters a callback declares, or -1 if it has no param()
-    # block (it takes whatever it's given, in $args). Invoke-PkRunspaceBatch
-    # reads a -WorkerScript's parameters the same way.
+    # How many parameters a callback declares, or -1 with no param() block.
+    # Invoke-PkRunspaceBatch reads a -WorkerScript the same way.
     param([Parameter(Mandatory)][scriptblock]$Callback)
     $ast = $Callback.Ast
     if ($ast -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
@@ -3642,9 +3513,8 @@ function Add-PkCrashedJob {
     Invoke-PkMessageHandler -Level Error -Message ("Error collecting runspace result" + $PkWhen + ": " + $PkError)
     if ($null -eq $PkHandler) { return }
     try {
-        # The job only goes to a handler that has room for it: a one-parameter
-        # handler with [CmdletBinding()] or [Parameter()] would throw on a
-        # second argument.
+        # The job only goes to a handler with room for it: a one-parameter
+        # advanced function would throw on a second argument.
         $pkParamCount = Get-PkHandlerParamCount -Callback $PkHandler
         $pkHandlerArgs = @($PkError, $PkJob)
         if ($pkParamCount -ne -1 -and $pkParamCount -lt 2) { $pkHandlerArgs = @(,$PkError) }
@@ -3656,10 +3526,9 @@ function Add-PkCrashedJob {
 }
 
 function Add-PkJobError {
-    # A finished worker's non-terminating errors: print each and record it
-    # with its job. Shared by the main loop and the abort drain. Called for a
-    # crashed worker too: its error stream holds only the errors before the
-    # one that stopped it.
+    # Prints a finished worker's non-terminating errors and records each with
+    # its job; for a crashed one, the errors before the crash. Shared by the
+    # main loop and the abort drain.
     param(
         [Parameter(Mandatory)][System.Collections.Specialized.OrderedDictionary]$PkOutcome,
         [hashtable]$PkJob,
@@ -3673,9 +3542,8 @@ function Add-PkJobError {
 }
 
 function Receive-PkCompletedHandle {
-    # The abort drain's collection pass: each finished worker's errors, crash
-    # and results, as Invoke-PkRunspaceBatch's main loop does it. Returns the
-    # workers still running.
+    # The abort drain's collection pass, as Invoke-PkRunspaceBatch's main loop
+    # does it. Returns the workers still running.
     param(
         [System.Collections.Generic.List[hashtable]]$Handles,
         [scriptblock]$ResultHandler,
@@ -3715,10 +3583,10 @@ function Receive-PkCompletedHandle {
 }
 
 function Invoke-PkGracefulDrain {
-    # After an abort: give running workers $TimeoutSeconds to finish, collect
-    # what they return, force-stop the rest. Leaves the native handler thread
-    # parked: on a window close it's released when Invoke-PkRun ends, so the
-    # rest of the run still gets the few seconds Windows allows.
+    # After an abort: give running workers $TimeoutSeconds, collect what they
+    # return, force-stop the rest. After a window close, the native console
+    # handler's thread stays held until Invoke-PkRun ends, since Windows ends
+    # the process once it returns.
     param(
         [Parameter(Mandatory)]
         [AllowEmptyCollection()]
@@ -3897,15 +3765,13 @@ function Invoke-PkRunspaceBatch {
     # Passing a parameter the worker doesn't declare fails the whole invoke
     # with an unhelpful binding error.
     $declaredParams = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    # Leaving out a mandatory one fails that job in binding, after others have
-    # started. Not checked with parameter sets, where what's needed depends on
-    # the set, and not for CancelToken, which is filled in when a job leaves
-    # it out.
+    # A missing mandatory one would fail that job in binding after others
+    # started. Not checked with parameter sets, nor for CancelToken, which is
+    # filled in.
     $mandatoryParams = [System.Collections.Generic.List[string]]::new()
     $hasParameterSets = $false
-    # A function's own scriptblock (${function:Name}) has the function as its
-    # Ast: its parameters are in function f($a) or in its body's param()
-    # block, as Get-PkHandlerParamCount reads them.
+    # ${function:Name}'s Ast is the function: its parameters are in f($a) or its
+    # body's param() block.
     $workerAst = $WorkerScript.Ast
     $workerParamList = $null
     if ($workerAst -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
@@ -3990,9 +3856,8 @@ function Invoke-PkRunspaceBatch {
         $allShared = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($n in (Get-PkWorkerSafeFunctionName)) { $null = $allShared.Add($n) }
         foreach ($n in $SharedFunctionNames)            { $null = $allShared.Add($n) }
-        # The kit's worker functions come from this module; yours from where
-        # you called this (a script's own functions, functions inside a
-        # function, a module's private ones).
+        # The kit's worker functions come from this module, yours from where you
+        # called this.
         $kitWorkerNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-PkWorkerSafeFunctionName), [System.StringComparer]::OrdinalIgnoreCase)
         $callerFns = Get-PkCallerFunction -SessionState $PSCmdlet.SessionState -Name @($allShared | Where-Object { -not $kitWorkerNames.Contains($_) })
         foreach ($sharedFn in $allShared) {
@@ -4015,23 +3880,18 @@ function Invoke-PkRunspaceBatch {
         # Each job starts in the caller's current location: the real folder,
         # since a New-PSDrive drive doesn't exist in the worker.
         $workerLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        # Every job runs this: move to that folder, then run the worker in its
-        # own scope with the job's values. Per job, because runspaces are
-        # reused. One script, not a Set-Location statement before the worker:
-        # with a second statement a pool runspace's pipeline never completed
-        # (5.1 and 7). The prefix shares the worker's first line, so error line
-        # numbers match its code. If the folder is gone, the job runs wherever
-        # its runspace is.
+        # Each job moves to that folder, then runs the worker in its own scope.
+        # One script, sharing the worker's first line so error line numbers
+        # match: with a separate Set-Location statement first, a pool runspace's
+        # pipeline never completes.
         $jobScript = 'param([string]$PkJobLocation, [hashtable]$PkJobValues) if ($PkJobLocation) { Set-Location -LiteralPath $PkJobLocation -ErrorAction SilentlyContinue }; & {' +
             $WorkerScript.ToString() + "`n} @PkJobValues"
 
         while ((-not $scanExhausted -or $handles.Count -gt 0) -and -not $Cts.Token.IsCancellationRequested) {
 
-            # An abort only raises a flag; Test-PkAbortSignal is what cancels
-            # the token. Checked before launching, so an abort raised since the
-            # last check (before the run, or by a -ResultHandler) starts
-            # nothing more, and per job, for one -NextJobProvider raises. The
-            # flag read is cheaper than a function call.
+            # The abort flag before launching, and per job: an abort raises it,
+            # and Test-PkAbortSignal cancels the token. A field read is cheaper
+            # than the call.
             if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
             while (-not $scanExhausted -and $handles.Count -lt $MaxConcurrent -and -not $Cts.Token.IsCancellationRequested -and -not [PkConsoleCtrl]::AbortRequested) {
                 if ($null -ne $JobParams) {
@@ -4042,10 +3902,9 @@ function Invoke-PkRunspaceBatch {
                         $nextJob = $null
                     }
                 } else {
-                    # A job is one hashtable, so the last value decides: $null
-                    # ends the run, otherwise the last hashtable is the job.
-                    # Anything else the provider let out (a leaked index, or a
-                    # hashtable before its answer) is ignored, with a warning.
+                    # The last value decides: $null ends the run, else the last
+                    # hashtable is the job. Anything else it output is ignored,
+                    # with a warning.
                     $nextRaw = Invoke-PkCallback -PkCallback $NextJobProvider -PkName '-NextJobProvider' -PkContext $pkCallbackContext
                     $nextJob = $null
                     $rawItems = @($nextRaw)   # empty when it output nothing: the end
@@ -4083,10 +3942,8 @@ function Invoke-PkRunspaceBatch {
 
                 $jobValues = @{}
                 foreach ($key in $nextJob.Keys) { $jobValues[$key] = $nextJob[$key] }
-                # $jobValues is case-insensitive, like binding: fewer keys than
-                # the job means a case-sensitive [hashtable]::new() job had two
-                # differing only in case (a -JobParams job's were refused before
-                # the run).
+                # $jobValues is case-insensitive: fewer keys means a
+                # case-sensitive job had two differing only in case.
                 if ($jobValues.Count -ne $nextJob.Count) {
                     throw ("Invoke-PkRunspaceBatch: a job from -NextJobProvider supplies " + (Get-PkCaseDuplicateJobKey -Job $nextJob) + ", which differ only in case. Parameter names don't, so the worker would get only one of them. Keep one.")
                 }
@@ -4141,10 +3998,10 @@ function Invoke-PkRunspaceBatch {
             }
             $handles = $stillPending
             if ($handles.Count -gt 0 -and ($scanExhausted -or $handles.Count -ge $MaxConcurrent)) {
-                # Until a worker finishes or the token is canceled. The 100 ms cap
-                # keeps worker messages, -PollCallback and the abort flag moving.
-                # WaitAny holds 63 handles at most on an STA thread, one of them the
-                # token; a worker past that is only noticed when the time is up.
+                # Until a worker finishes or the token is canceled; at most 100
+                # ms, to keep worker messages and the abort flag moving. WaitAny
+                # takes 63 handles on an STA thread: at most 62 workers plus the
+                # token.
                 $workerWaits = [System.Collections.Generic.List[System.Threading.WaitHandle]]::new()
                 foreach ($h in $handles) {
                     if ($workerWaits.Count -ge 62) { break }
@@ -4177,10 +4034,9 @@ function Invoke-PkRunspaceBatch {
             # A worker stuck in a .NET call can't be stopped, and Dispose()
             # would wait for it, so close in the background.
             if ($stillRunning) {
-                # An abandoned worker can run on to its last line once its call
-                # returns. Cancel the token so one that checks
-                # Test-PkCancelRequested before an irreversible step is told,
-                # even on a non-abort exit (one of your callbacks threw).
+                # An abandoned worker can run on once its call returns: cancel
+                # the token so one that checks Test-PkCancelRequested is told,
+                # even on a non-abort exit.
                 try { $Cts.Cancel() } catch { }   # already disposed by its owner: nothing left to tell
                 try { $null = $pool.BeginClose($null, $null) } catch { }   # teardown only; the exception in flight, if any, is the one to surface
             }
@@ -4202,15 +4058,9 @@ function Invoke-PkRunspaceBatch {
 # ==============================================================================
 
 function Get-PkCallerFunction {
-    # Looks function names up in the caller's session state, from its current
-    # scope: a script's own functions, functions defined inside the calling
-    # function, a calling module's private ones. Get-Item Function: here would
-    # search this module, and InvokeCommand.GetCommand only finds global ones.
-    # A scriptblock made from text and run with InvokeScript(SessionState) is
-    # dot-sourced into the caller's scope, so the work happens inside & { }
-    # with the names as quoted literals: nothing is assigned there.
-    # -FollowAlias follows an alias to its function. Returns a hashtable:
-    # name -> FunctionInfo (missing = not found).
+    # Looks function names up in the caller's session state from its current
+    # scope, inside & { } with the names as literals. Returns name ->
+    # FunctionInfo; -FollowAlias follows an alias to its function.
     param(
         [Parameter(Mandatory)][System.Management.Automation.SessionState]$SessionState,
         [string[]]$Name,
@@ -4250,28 +4100,19 @@ function Get-PkCallerFunction {
 }
 
 function Get-PkCommandKind {
-    # What a worker would need to run a command, given what the caller's
-    # session resolves its name to ($Fn from Get-PkCallerFunction -FollowAlias,
-    # or $null): 'Function' (one of your session's functions - must be
-    # shared), 'UnloadableModuleFunction' (from a module a worker can't
-    # autoload), or 'Other' (cmdlet, program, autoloadable module function,
-    # or unknown). Uses the Alias: and Function: drives, not Get-Command,
-    # which searches every module on $env:PSModulePath for a name that
-    # doesn't resolve, on every Invoke-PkRunspaceBatch call.
+    # What a worker needs to run a command the caller's session resolves to $Fn:
+    # 'Function' (yours, must be shared), 'UnloadableModuleFunction' (from a
+    # module a worker can't autoload) or 'Other'. The names are resolved through
+    # the Alias: and Function: drives, since Get-Command searches every module
+    # for a name it can't find.
     param([System.Management.Automation.FunctionInfo]$Fn)
     if ($null -eq $Fn) { return 'Other' }
     if ([string]::IsNullOrEmpty($Fn.ModuleName)) { return 'Function' }
-    # The kit's own: a worker is given only the worker-safe ones, so the rest
-    # are treated like your own functions. (With the kit's module installed a
-    # worker could auto-load them, but they aren't made for workers.)
+    # The kit's own: a worker gets only the worker-safe ones, so the rest count
+    # as your functions.
     if ($Fn.ModuleName -eq 'ParallelKit') { return 'Function' }
-    # A module function (Get-FileHash, say) autoloads in a worker like a
-    # cmdlet does - but only if the module can be found by name. One imported
-    # by path from elsewhere can't. Remembered for the session: on 5.1 each
-    # lookup searches all of PSModulePath (51 ms with 154 modules on it), for
-    # every Invoke-PkRunspaceBatch call. So a module installed mid-session is
-    # missed until a new window, but one added to PSModulePath isn't: that's
-    # part of the key.
+    # A module function autoloads in a worker only if its module can be found by
+    # name. Cached per session (a lookup is slow on 5.1), keyed by PSModulePath.
     $key = $env:PSModulePath + '|' + $Fn.ModuleName
     $found = $false
     if (-not [PkState]::ModuleFound.TryGetValue($key, [ref]$found)) {
@@ -4283,10 +4124,8 @@ function Get-PkCommandKind {
 }
 
 function Get-PkCaseDuplicateJobKey {
-    # Two keys of a job hashtable that differ only in case, as "'Id' and
-    # 'id'", else $null. Only a case-sensitive [hashtable]::new() can hold
-    # them; the worker's copy is case-insensitive, like parameter binding, so
-    # they'd collapse into one, the later silently winning.
+    # Two keys differing only in case, as "'Id' and 'id'", else $null. They'd
+    # collapse into one in the worker's case-insensitive copy.
     param([Parameter(Mandatory)][hashtable]$Job)
     $seen = @{}
     foreach ($key in $Job.Keys) {
@@ -4298,12 +4137,9 @@ function Get-PkCaseDuplicateJobKey {
 }
 
 function Get-PkScriptBlockJobKey {
-    # The first key of a job hashtable whose value is a scriptblock, or holds
-    # one up to three levels down (in arrays, lists, dictionaries and
-    # [pscustomobject]s), else $null. A scriptblock belongs to the runspace
-    # that made it: run in a worker it executes against the main thread's
-    # session state, which can corrupt it (the kit's own functions vanish
-    # mid-run), crash, or hang.
+    # The first job key holding a scriptblock, up to three levels down, else
+    # $null. Run in a worker, a scriptblock executes against the main thread's
+    # session state, which can corrupt it or hang.
     param([Parameter(Mandatory)][hashtable]$Job)
     foreach ($key in $Job.Keys) {
         if (Test-PkHoldsScriptBlock -Value $Job[$key] -Depth 3) { return [string]$key }
@@ -4312,10 +4148,8 @@ function Get-PkScriptBlockJobKey {
 }
 
 function Test-PkHoldsScriptBlock {
-    # Get-PkScriptBlockJobKey's walk. Leaves (strings, numbers) are checked
-    # inline rather than through a call, so a big object[] stays cheap, and
-    # a collection whose element type can't hold anything (byte[], string[],
-    # List[int]) isn't walked at all.
+    # Get-PkScriptBlockJobKey's walk. Leaves are checked inline, and a
+    # collection of value types or strings isn't walked.
     param($Value, [int]$Depth)
     if ($null -eq $Value) { return $false }
     if ($Value -is [scriptblock]) { return $true }
@@ -4341,9 +4175,8 @@ function Test-PkHoldsScriptBlock {
             if ($Depth -gt 1 -and (Test-PkHoldsScriptBlock -Value $inner -Depth ($Depth - 1))) { return $true }
         }
     } catch {
-        # A collection other threads are changing (a results sink shared by
-        # workers) can't be enumerated safely, and PowerShell may wrap the
-        # error, so catch anything. Skip it: such sinks hold results, not code.
+        # A collection other threads are changing can't be enumerated safely:
+        # skip it (such sinks hold results, not code).
         return $false
     }
     return $false
@@ -4357,9 +4190,7 @@ function Get-PkScriptBlockJobMessage {
 }
 
 function Get-PkPredefinedVariable {
-    # The names a worker can read without declaring them: what a fresh
-    # runspace has, what PowerShell makes on demand, and the kit's own worker
-    # globals. Read once per session.
+    # The names a worker can read without declaring them. Read once per session.
     $known = [PkState]::PredefinedVariables
     if ($null -ne $known) { return ,$known }
     $known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -4368,13 +4199,12 @@ function Get-PkPredefinedVariable {
         $null = $ps.AddScript('Get-ChildItem Variable: | ForEach-Object { $_.Name }')
         foreach ($name in $ps.EndInvoke($ps.BeginInvoke())) { $null = $known.Add([string]$name) }
     } finally { $ps.Dispose() }
-    # A fixed list, since PowerShell only makes these where they mean
-    # something (in a pipeline, after -match or a program, in an event's
-    # action, ...), so a fresh runspace has none of them.
+    # PowerShell makes these only where they mean something, so a fresh runspace
+    # has none.
     foreach ($name in '_', 'PSItem', 'Matches', 'LASTEXITCODE', 'this', 'PSCmdlet', 'foreach', 'switch', 'OFS', 'PROFILE',
         'Event', 'EventArgs', 'EventSubscriber', 'Sender', 'SourceIdentifier', 'PSSenderInfo', 'PSDebugContext', 'PSLogUserData', 'PSModuleAutoLoadingPreference') { $null = $known.Add($name) }
-    # Automatic or preference variables only one of 5.1 and 7 has, so a worker
-    # written for both can test for them.
+    # Automatic or preference variables that exist on only one of 5.1 and 7, so
+    # a worker written for both can test for them.
     foreach ($name in 'IsWindows', 'IsLinux', 'IsMacOS', 'IsCoreCLR', 'PSStyle', 'EnabledExperimentalFeatures', 'PSNativeCommandArgumentPassing', 'PSNativeCommandUseErrorActionPreference',
         'ConsoleFileName', 'MaximumAliasCount', 'MaximumDriveCount', 'MaximumErrorCount', 'MaximumFunctionCount', 'MaximumVariableCount') { $null = $known.Add($name) }
     $null = $known.Add('PkWorkerQueue'); $null = $known.Add('PkCancelToken')
@@ -4395,7 +4225,7 @@ function Get-PkCommandVariable {
     # the name.
     $takesValue = @('Value', 'Description', 'Option', 'Scope', 'Visibility', 'Include', 'Exclude', 'FileName', 'BaseDirectory', 'UICulture', 'SupportedCommand',
         'ErrorAction', 'WarningAction', 'InformationAction', 'ProgressAction', 'OutBuffer', 'ea', 'wa', 'infa', 'proga', 'ob')
-    $expect = ''            # what the next bare element is: a parameter's 'name' or 'value', or nothing's
+    $expect = ''            # what the next bare element is: a parameter's 'name', its 'value', or '' for neither
     $positionalDone = $false
     foreach ($element in ($Command.CommandElements | Select-Object -Skip 1)) {
         $value = $element
@@ -4424,9 +4254,9 @@ function Get-PkCommandVariable {
 }
 
 function Get-PkUndeclaredVariable {
-    # The variable reads in a worker's code whose variable it never declares
-    # or assigns, anywhere in it (order is ignored), as VariableExpressionAsts.
-    # Left out: $global: and drive-qualified ones.
+    # The variables a worker reads but never declares or assigns (order
+    # ignored), as VariableExpressionAsts. $global: and drive-qualified ones are
+    # left out.
     param([System.Management.Automation.Language.Ast]$Ast)
     $declared = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $reads = [System.Collections.Generic.List[object]]::new()
@@ -4585,11 +4415,9 @@ function Test-PkWorkerSafetyCore {
         $scriptVarScopes = [System.Collections.Generic.List[object]]::new()
         if ($t.IsWorkerBody) {
             foreach ($nested in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)) { $scriptVarScopes.Add($nested) }
-            # A function defined inside the worker script is in the same
-            # position as a shared one: called from a closure, its $script:
-            # can read as empty.
-            # Not the worker itself when it's a function (${function:Name}):
-            # its body is the worker's top level.
+            # A function defined inside the worker is like a shared one: called
+            # from a closure, its $script: can read as empty. The worker itself,
+            # given as ${function:Name}, isn't one of these.
             foreach ($innerFn in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
                 if (-not [object]::ReferenceEquals($innerFn, $ast)) { $scriptVarScopes.Add($innerFn.Body) }
             }
@@ -4606,9 +4434,8 @@ function Test-PkWorkerSafetyCore {
             }
         }
 
-        # Not shared functions: one reading its caller's variables is ordinary.
-        # Each name once, at its first line without pk:ignore. A $script: the
-        # rule above looked at isn't a second finding.
+        # Not shared functions. Each name once, at its first line without
+        # pk:ignore.
         if ($t.IsWorkerBody) {
             $closureNote = ""
             if ($null -ne $WorkerScript.Module -and $WorkerScript.Module.Name -like '__DynamicModule_*') { $closureNote = ".GetNewClosure() doesn't carry variables into a worker: " }
@@ -4629,15 +4456,10 @@ function Test-PkWorkerSafetyCore {
                              Text = ($t.Where + " (line " + $cv.Extent.StartLineNumber + ") casts a scriptblock to the delegate [" + $cv.Type.TypeName.Name + "] - this can hang or crash a worker") })
         }
 
-        # The implicit form: a scriptblock literal, or a variable assigned one
-        # anywhere in this code, passed to a method or constructor:
-        # $dict.GetOrAdd($k, { }), [System.Lazy[object]]::new($factory). .NET
-        # gets a delegate all the same. Either can be wrapped (see
-        # Get-PkUnwrappedExpression). Matched by variable name, not flow.
-        # .ForEach()/.Where() take real scriptblocks. Storage methods
-        # ($list.Add($sb), $queue.Enqueue($sb)) make no delegate and aren't
-        # flagged, so a collection typed to hold delegates (List[Func[object]])
-        # isn't caught.
+        # A scriptblock, or a variable assigned one anywhere here (matched by
+        # name, not by tracking data flow), passed to a .NET method or
+        # constructor becomes a delegate. Storage methods (Add, Enqueue, ...)
+        # make no delegate and aren't flagged.
         $storageMethods = @('Add', 'AddRange', 'Insert', 'Enqueue', 'Push', 'TryAdd', 'Contains', 'Remove', 'IndexOf', 'set_Item')
         $scriptBlockVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($assign in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
@@ -4674,10 +4496,9 @@ function Test-PkWorkerSafetyCore {
 #  Public functions (the ones README.md documents)
 # ==============================================================================
 
-# Dot-sourcing imports these globally: a .GetNewClosure() block only sees global
-# functions, so a callback of yours can call them. The same list is
-# $publicFunctions in ParallelKit.Harness.ps1; keep the two in step. The module's
-# manifest is made from this one.
+# Dot-sourcing imports these globally, so callbacks can call them. Keep in step
+# with the harness's $publicFunctions; the module's manifest is made from this
+# list.
 Export-ModuleMember -Function @(
     'Set-PkMessageHandler', 'Write-PkMessage', 'Initialize-ParallelKit', 'Register-PkCancellationSource',
     'Unregister-PkCancellationSource', 'Reset-PkAbortState', 'Request-PkAbort', 'Test-PkAbortSignal', 'Test-PkCancelRequested',
