@@ -2868,7 +2868,10 @@ function Invoke-PkProcessDispatchCore {
             }
         }
 
-        while ((-not $pkProviderExhausted) -and $pkActiveGroupCount -lt $pkMaxQueueAhead -and (-not $pkCancelToken.IsCancellationRequested)) {
+        # The abort flag per group too, so an abort raised by -GroupProvider,
+        # -JobBuilder, -GroupReleaseCheck or -GroupCompleteCallback asks for
+        # no more groups on this pass.
+        while ((-not $pkProviderExhausted) -and $pkActiveGroupCount -lt $pkMaxQueueAhead -and (-not $pkCancelToken.IsCancellationRequested) -and (-not [PkConsoleCtrl]::AbortRequested)) {
             # Invoke-PkCallback inlined, to count the values the provider
             # output. Collected by plain assignment, `return ,@('a', 'b')` (one
             # value, a list) and two values output separately are the same
