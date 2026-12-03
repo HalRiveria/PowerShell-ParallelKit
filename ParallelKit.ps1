@@ -1593,9 +1593,9 @@ function Resolve-PkArgumentList {
         # Windows drops trailing dots and spaces from a file name, so
         # 'run.cmd.' still runs through cmd.exe. cmd.exe itself, given a list
         # (cmd /c tool "a b"), reads its command line the same way, so it gets
-        # the same quoting.
+        # the same quoting, under a drive-relative path (C:cmd.exe) too.
         $exeName = $FilePath.Trim().Trim('"').TrimEnd(' ', '.')
-        $forBatchFile = ($exeName -match '\.(bat|cmd)$' -or $exeName -match '(^|[\\/])cmd(\.exe)?$')
+        $forBatchFile = ($exeName -match '\.(bat|cmd)$' -or $exeName -match '(^|[\\/:])cmd(\.exe)?$')
         return (ConvertTo-PkArgumentStringCore -Arguments @($Arguments) -ForBatchFile:$forBatchFile)
     }
     return [string]$Arguments

@@ -3075,6 +3075,24 @@ if ($compiled) {
     Test-Assert ($cmdHits -eq 0 -and $cmdThrew -eq 0) ("a quote in a list element can't make cmd.exe /c run another command (" + $cmdHits + " of " + ($cmdNames.Count * $injPayloads.Count) + " did, " + $cmdThrew + " failed to run)")
     $cmdBatch = Invoke-PkProcessBatch -MaxConcurrent 1 -Commands @(@{ FilePath = 'cmd.exe'; WorkingDirectory = $injDir; Arguments = @('/d', '/c', 'echo', $injPayloads[0]) })
     Test-Assert (-not [System.IO.File]::Exists($injMarker) -and $cmdBatch.Results[0].ExitCode -eq 0) "the same for cmd.exe through the batch"
+    # A drive-relative path (C:cmd.exe, from System32 as that drive's current
+    # folder) still names cmd.exe, so it gets the same quoting.
+    $sys32 = Join-Path $env:SystemRoot 'System32'
+    $cmdDrive = $sys32.Substring(0, 2)
+    $relHits = 0
+    $relThrew = 0
+    $relRan = 0
+    Push-Location -LiteralPath $sys32
+    try {
+        foreach ($cmdName in @(($cmdDrive + 'cmd.exe'), ($cmdDrive + 'cmd'), ($cmdDrive + 'CMD.EXE.'))) {
+            try {
+                $relResult = Invoke-PkProcessWithTimeout -FilePath $cmdName -Arguments @('/d', '/c', 'echo', $injPayloads[0]) -WorkingDirectory $injDir -TimeoutMs 10000
+                if ($relResult.ExitCode -eq 0) { $relRan++ }
+            } catch { $relThrew++; Write-Host "  injection probe threw: $_" }
+            if ([System.IO.File]::Exists($injMarker)) { $relHits++; [System.IO.File]::Delete($injMarker) }
+        }
+    } finally { Pop-Location }
+    Test-Assert ($relHits -eq 0 -and $relThrew -eq 0 -and $relRan -eq 3) ("nor under a drive-relative path to cmd.exe (" + $relHits + " of 3 did, " + $relThrew + " failed to run, " + $relRan + " ran)")
 
     # A line break would end cmd.exe's command line and drop the rest, so it's
     # refused for a batch file, and still fine for any other program.
