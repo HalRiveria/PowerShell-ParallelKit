@@ -4998,7 +4998,7 @@ $rxCmd = Join-Path $env:TEMP ('pk-harness-aw-' + $PID + '.cmd')
 $rxError = $null
 [PkChildProcessJob]::TestNoTreeJob = $true
 [PkStreamReadTask]::TestFailRunAfter = 1
-[PkStreamReadTask]::TestFailRunDelayMs = 1500
+[PkStreamReadTask]::TestFailRunDelayMs = 3000
 try { $null = Start-PkProcess -FilePath $cmdExe -Arguments ('/d /c start "" /b cmd /d /c "' + $rxCmd + '" & ping -n 30 127.0.0.1 >nul') } catch { $rxError = [string]$_ } finally { [PkStreamReadTask]::TestFailRunAfter = -1; [PkStreamReadTask]::TestFailRunDelayMs = 0; [PkChildProcessJob]::TestNoTreeJob = $false; Remove-Item -LiteralPath $rxCmd -ErrorAction SilentlyContinue }
 $rxLeft = Get-HarnessRollbackLeft $rsW
 foreach ($l in $rxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }

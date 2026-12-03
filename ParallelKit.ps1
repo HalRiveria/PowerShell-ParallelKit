@@ -1994,13 +1994,14 @@ function Stop-PkJobProcess {
     param([System.Collections.Generic.List[hashtable]]$Jobs, [string]$Why = 'a force-stop')
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     $running = @(foreach ($p in $procs) { if ($p.HasExited -eq $false) { $p } })
-    try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
+    $killed = $false
+    try { $killed = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
     # Each killed program's tree job again, as Stop-PkProgramTree does after a
-    # kill: a second KillTree fails only if Windows won't end it. A program
-    # with no tree job was killed by taskkill /T, which can miss some.
+    # kill: a second KillTree fails only if Windows won't end it. A killed
+    # program with no tree job may have left a child whose parent had exited.
     foreach ($p in $running) {
         try {
-            if (-not [PkChildProcessJob]::HasTree($p)) { Write-PkKillTreeWarning -ProcessId $p.Id -Why $Why -NoTree }
+            if (-not [PkChildProcessJob]::HasTree($p)) { if ($killed -and $p.HasExited) { Write-PkKillTreeWarning -ProcessId $p.Id -Why $Why -NoTree } }
             elseif (-not [PkChildProcessJob]::KillTree($p)) { Write-PkKillTreeWarning -ProcessId $p.Id -Why $Why }
         } catch { }  # best effort, as above
     }
@@ -2101,9 +2102,9 @@ function Stop-PkProgramTree {
         if ([PkChildProcessJob]::KillTree($Process)) { return $done }
         return 'Refused'
     }
-    # Without a tree job, taskkill /T killed the program and the children it
-    # could find through their parents, missing any whose parent had exited;
-    # one that had exited can't be reached at all.
+    # Without a tree job, the kill (taskkill /T, or the program alone if
+    # taskkill failed) misses at least a child whose parent had exited; what a
+    # program that had exited left can't be reached at all.
     if ($killed) { return 'KilledNoTree' }
     return 'NoTree'
 }
@@ -2139,7 +2140,7 @@ function Write-PkKillTreeWarning {
     param([int]$ProcessId, [string]$Why, [switch]$NoTree)
     if ($NoTree) {
         if (-not [PkChildProcessJob]::ClaimNoTreeWarning()) { return }
-        Write-PkMessage ("[WARNING] Killing process " + $ProcessId + " (" + $Why + ") may have left what it started running: the program has no Job Object of its own, and taskkill /T misses a child whose parent has already exited. Shown once.") -Level Warn
+        Write-PkMessage ("[WARNING] Killing process " + $ProcessId + " (" + $Why + ") may have left what it started running: the program has no Job Object of its own, so killing it can miss what it started, such as a child whose parent has already exited. Shown once.") -Level Warn
         return
     }
     if (-not [PkChildProcessJob]::ClaimKillTreeWarning()) { return }
