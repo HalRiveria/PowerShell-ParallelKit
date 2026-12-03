@@ -6521,6 +6521,7 @@ try {
         @{ Name = 'both'; FilePath = $boExe; Arguments = '/d /c cd& exit 7'; WorkingDirectory = $boDir }
         @{ Name = 'missing'; FilePath = $boMissing; Arguments = '/d /c exit 7' }
         @{ Name = 'not a program'; FilePath = $boText; Arguments = '/d /c exit 7' }
+        @{ Name = 'missing folder'; FilePath = $cmdExe; Arguments = '/d /c exit 7'; WorkingDirectory = (Join-Path $boDir 'pk-bo-missing') }
     )
     foreach ($boPath in 'job', 'fallback') {
         [PkChildProcessJob]::TestUseProcessStart = ($boPath -eq 'fallback')
@@ -6538,7 +6539,7 @@ try {
             Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boLine -match '^"[^"]*\\EEEEEE~\d\\PK-BO-~\d\.EXE" /d /c echo ') ("a program past 260 characters runs by its short name, its arguments as given, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boLine }) + ")")
             $r = $boRows['folder']
             $boCd = ([string]$r.Stdout).Trim()
-            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boCd -like '*~*' -and $boCd -like '*\EEEEEE~*') ("a working folder past 259 characters is used by its short name, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boCd }) + ")")
+            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boCd -like '*\EEEEEE~*') ("a working folder past 259 characters is used by its short name, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boCd }) + ")")
             $r = $boRows['both']
             Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and ([string]$r.Stdout).Trim() -ceq $boCd) ("and both at once, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { ([string]$r.Stdout).Trim() }) + ")")
         } else {
@@ -6547,11 +6548,12 @@ try {
 
         # No short name (the file doesn't exist), or the short name fails
         # too (not a program): the error is the first try's, for the path
-        # given.
-        foreach ($boName in 'missing', 'not a program') {
-            $r = $boRows[$boName]
-            $boGiven = $boRows[$boName].Command['FilePath']
-            Test-Assert ($null -ne $r.StartError -and $r.StartError -like ("Start-PkProcess: could not start '" + $boGiven + "': *") -and $r.StartError -notlike '*~*' -and $null -eq $r.ExitCode) ("a " + $boName + " past 260 characters fails with the error for the path given, " + $boLabel + " (" + $r.StartError + ")")
+        # given. Without a short name it also says the length is why.
+        foreach ($boCase in @(@{ N = 'missing'; Note = "*The program's path is * characters: Windows won't start a program by a path of 260 or more*Use a shorter path." }, @{ N = 'not a program'; Note = $null }, @{ N = 'missing folder'; Note = "*The working folder's path is * characters: Windows won't start a program in a folder of 259 or more*Use a shorter path." })) {
+            $r = $boRows[$boCase.N]
+            $boGiven = $r.Command['FilePath']
+            $boNoteRight = $(if ($null -ne $boCase.Note) { $r.StartError -like $boCase.Note } else { $r.StartError -notlike '*Use a shorter path*' })
+            Test-Assert ($null -ne $r.StartError -and $r.StartError -like ("Start-PkProcess: could not start '" + $boGiven + "': *") -and $r.StartError -notlike '*\EEEEEE~*' -and $r.StartError -notlike '*PK-BO-~*' -and $boNoteRight -and $null -eq $r.ExitCode) ("a " + $boCase.N + " past 260 characters fails with the error for the path given" + $(if ($null -ne $boCase.Note) { ", saying the length is why" } else { "" }) + ", " + $boLabel + " (" + $r.StartError + ")")
         }
     }
     if ($boShortNames) {

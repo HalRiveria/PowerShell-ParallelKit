@@ -885,7 +885,11 @@ public static class PkChildProcessJob
     // back without it, since CreateProcess refuses a prefixed program path.
     public static string GetShortPath(string path)
     {
-        if (string.IsNullOrEmpty(path) || !Path.IsPathRooted(path)) { return null; }
+        if (string.IsNullOrEmpty(path)) { return null; }
+        // .NET Framework throws here on characters like " and |; it's asked
+        // after a start has failed, and mustn't replace that error.
+        try { if (!Path.IsPathRooted(path)) { return null; } }
+        catch (ArgumentException) { return null; }
         string full = path.Replace('/', '\\');
         if (!full.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
@@ -1820,6 +1824,7 @@ function Start-PkProcessCore {
     # script, and a $null process would be polled forever. The path handling
     # is in here too: it throws on characters Windows doesn't allow.
     $started = $null
+    $lengthNote = ""
     try {
         if ($WorkingDirectory) {
             if ($null -ne $here) { $WorkingDirectory = Resolve-PkFileSystemPath -Path $WorkingDirectory -Here $here -CallerState $CallerState }
@@ -1870,7 +1875,12 @@ function Start-PkProcessCore {
                 $shortDir = $null
                 if ($longFile.Length -ge 260) { $shortFile = [PkChildProcessJob]::GetShortPath($longFile) }
                 if ($longDir.Length -ge 259) { $shortDir = [PkChildProcessJob]::GetShortPath($longDir) }
-                if ($null -eq $shortFile -and $null -eq $shortDir) { throw }
+                if ($null -eq $shortFile -and $null -eq $shortDir) {
+                    # Windows' own error doesn't say the length is why.
+                    if ($longFile.Length -ge 260) { $lengthNote = "The program's path is " + $longFile.Length + " characters: Windows won't start a program by a path of 260 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    elseif ($longDir.Length -ge 259) { $lengthNote = "The working folder's path is " + $longDir.Length + " characters: Windows won't start a program in a folder of 259 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    throw
+                }
                 if ($null -ne $shortFile) { $psi.FileName = $shortFile }
                 if ($null -ne $shortDir) { $psi.WorkingDirectory = $shortDir }
             }
@@ -1881,6 +1891,7 @@ function Start-PkProcessCore {
         # Windows' reason, without PowerShell's "Exception calling <method>" wrapper.
         $reason = [string]$_
         if ($_.Exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $_.Exception.InnerException) { $reason = $_.Exception.InnerException.Message }
+        if ($lengthNote) { $reason = $reason.TrimEnd('.') + ". " + $lengthNote }
         # The original goes along as the inner exception: the batch reads Windows' error code from it.
         throw [System.Management.Automation.RuntimeException]::new("Start-PkProcess: could not start '" + $FilePath + "'" + $tried + ": " + $reason, $_.Exception)
     }

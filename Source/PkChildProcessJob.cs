@@ -643,7 +643,11 @@ public static class PkChildProcessJob
     // back without it, since CreateProcess refuses a prefixed program path.
     public static string GetShortPath(string path)
     {
-        if (string.IsNullOrEmpty(path) || !Path.IsPathRooted(path)) { return null; }
+        if (string.IsNullOrEmpty(path)) { return null; }
+        // .NET Framework throws here on characters like " and |; it's asked
+        // after a start has failed, and mustn't replace that error.
+        try { if (!Path.IsPathRooted(path)) { return null; } }
+        catch (ArgumentException) { return null; }
         string full = path.Replace('/', '\\');
         if (!full.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
