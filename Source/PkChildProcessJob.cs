@@ -17,25 +17,16 @@ public sealed class PkStartedProcess
     public StreamReader Stderr;
 }
 
-// Reads one of a program's output streams to its end, in chunks, so what has
-// arrived can be taken at any time (Snapshot): something the program started
-// can hold the stream open long after it exits. The first snapshot taken
-// before the end is the stream's text from then on, and the task's result;
-// without one, the result is the whole text. The read goes on to the end
-// either way, dropping what it no longer needs, so nothing that writes to the
-// stream blocks on a full pipe. The reader is closed there.
+// Reads one output stream to its end, in chunks, so what has arrived can be
+// taken at any time (Snapshot): a leftover child can hold the stream open long
+// after the program exits. The read goes on to the end either way, so no writer
+// blocks on a full pipe.
 //
-// No text ends in half a character: the decoder carries one split across two
-// reads over to the next, and a snapshot leaves out a surrogate pair's first
-// half whose second hasn't arrived. With a cap (maxChars), only the first half
-// and the last half of a longer stream are kept, never split inside a pair,
-// and DroppedChars counts the rest.
+// No text ends in half a character. With a cap, the first and last halves are
+// kept and DroppedChars counts the rest.
 //
-// Each read has a thread of its own (LongRunning), not a pool thread: it
-// blocks until every holder of the stream's write end has let go (at the
-// latest when PowerShell exits: they're in the Job Object). Leftover programs
-// holding their output would otherwise use up the pool, and a new program's
-// reads would wait for it to grow and hit their stream timeout.
+// Each read has its own thread, not a pool one: held streams would otherwise
+// use up the pool and stall new programs' reads.
 public sealed class PkStreamReadTask : Task<string>
 {
     private sealed class Buffer
@@ -48,11 +39,9 @@ public sealed class PkStreamReadTask : Task<string>
         private string _kept;
         private readonly object _gate = new object();
         public volatile bool ReaderClosed;
-        // The cap's tail: the last chars read, a ring once it's full. It
-        // grows with the output, so a cap costs nothing until output reaches
-        // it. _tailCap is 0 with no cap. A head that turns away a pair's
-        // first half gives the tail its slot, before the tail is allocated,
-        // so output that fits the cap is kept whole.
+        // The cap's tail: the last chars read, a ring once full, grown with the
+        // output. _tailCap is 0 with no cap; it takes the slot the head turns
+        // away from half a pair.
         private readonly int _headCap;
         private int _tailCap;
         private bool _headFull;
@@ -165,10 +154,8 @@ public sealed class PkStreamReadTask : Task<string>
     private readonly Buffer _buffer;
     private PkStreamReadTask(Buffer buffer) : base(new Func<string>(buffer.Pump), TaskCreationOptions.LongRunning) { _buffer = buffer; }
 
-    // Harness only: n >= 0 makes the Run after the next n throw, as one whose
-    // thread can't be created would; -1, the default, is off. With
-    // TestFailRunDelayMs above 0, that Run waits that long before throwing, so
-    // a program that ends at once has exited by then.
+    // Harness only: n >= 0 makes the Run after the next n throw, as if its
+    // thread couldn't be made (-1: off), after TestFailRunDelayMs if set.
     public static int TestFailRunAfter = -1;
     public static int TestFailRunDelayMs = 0;
 
@@ -199,12 +186,9 @@ public sealed class PkStreamReadTask : Task<string>
     public bool TestReaderClosed { get { return _buffer.ReaderClosed; } }
 }
 
-// A Windows Job Object with KILL_ON_JOB_CLOSE: every child process assigned
-// to it dies when this process exits for ANY reason, force-kill included.
-// Each program the kit starts also gets a job of its own (its tree job),
-// nested in that one, so the program and everything it started can be
-// killed at once (KillTree), including a child whose parent has already
-// exited, which taskkill /T can't find.
+// A Job Object with KILL_ON_JOB_CLOSE: everything in it dies when this process
+// exits, force-kill included. Each program also gets a nested tree job, so
+// KillTree ends it and everything it started, orphans included.
 public static class PkChildProcessJob
 {
     private const int JobObjectExtendedLimitInformation = 9;
@@ -267,10 +251,8 @@ public static class PkChildProcessJob
     }
     private static readonly ConditionalWeakTable<Process, TreeJob> _treeJobs = new ConditionalWeakTable<Process, TreeJob>();
 
-    // Harness only: start programs without a tree job, to test the taskkill
-    // path; or have TryStart's first CreateProcess, with the tree job, count
-    // as refused, to test its retry without one. TestFailTerminate makes
-    // KillTree's TerminateJobObject count as refused, leaving the tree running.
+    // Harness only: start without a tree job, have TryStart's first try with it
+    // count as refused, or have KillTree's TerminateJobObject count as refused.
     public static bool TestNoTreeJob = false;
     public static bool TestRefuseTreeJob = false;
     public static bool TestFailTerminate = false;
@@ -281,11 +263,9 @@ public static class PkChildProcessJob
         catch (ArgumentException) { CloseHandle(treeJob); }   // already has one: a second Assign of the same Process
     }
 
-    // Kills every process in the program's tree job. False if it has none,
-    // or Windows refused: Stop-PkProcessTree then uses taskkill. The job stays open
-    // until ReleaseTree (Complete-PkProcess, or the kit's own kill paths) or
-    // garbage collection, so a second KillTree, as -KillTreeOnExit makes
-    // after a time-limit kill or a force-stop, ends an empty job and succeeds.
+    // Ends every process in the program's tree job; false with no tree job or
+    // on a refusal. The job stays open until ReleaseTree, so a second KillTree
+    // ends an empty job and succeeds.
     public static bool KillTree(Process process)
     {
         if (process == null) { return false; }
@@ -362,12 +342,9 @@ public static class PkChildProcessJob
         }
     }
 
-    // Never throws: a failed assignment only loses the force-kill cleanup
-    // for that one process. Once it's in the kit's job, it also gets a tree
-    // job (Windows nests it); without one, a kill uses taskkill. reason says
-    // why it failed ("Win32 error 5", or what was thrown), null when it
-    // worked. Per call: LastError is shared, and another thread's start can
-    // change it before the caller reads it.
+    // Never throws: a failed assignment only loses cleanup for that process. A
+    // program in the kit's job gets a nested tree job too. reason is why it
+    // failed, null when it worked (LastError is shared across threads).
     public static bool Assign(System.Diagnostics.Process process, out string reason)
     {
         reason = null;
@@ -397,24 +374,14 @@ public static class PkChildProcessJob
 
     // ---- Starting a program inside the job from its first instruction ----
     //
-    // Process.Start can only be followed by Assign, so a program that starts a
-    // child straight away (cmd /c tool.exe) can do so before it's in the job,
-    // and that child survives a force-kill. TryStart has Windows put the
-    // program in the job as it creates it (PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    // Windows 10 / Server 2016+), so its children join too.
+    // Process.Start can only be followed by Assign, so a child started at once
+    // can escape the job. TryStart has Windows put the program in the job as it
+    // creates it (PROC_THREAD_ATTRIBUTE_JOB_LIST), and otherwise starts it as
+    // Process.Start does.
     //
-    // Everything else copies Process.Start with UseShellExecute = false:
-    // command line, Windows' own search for a bare name, CREATE_NO_WINDOW,
-    // redirected stdout/stderr, and the default encoding. stdin is NUL, or
-    // PowerShell's own as Process.Start passes it.
-    //
-    // The pipe ends the child writes to must be inheritable while it's
-    // created, and a plain Process.Start elsewhere in PowerShell inherits
-    // every inheritable handle: it would hold our output open until it exits.
-    // .NET's own start lock keeps those apart, so TryStart takes it (found by
-    // reflection) and returns null, for Process.Start plus Assign, when it
-    // isn't there in a form it knows. The handle list keeps our child from
-    // inheriting anyone else's handles.
+    // It holds .NET's start lock (found by reflection), so no other start
+    // inherits our pipe ends, and returns null for Process.Start plus Assign
+    // when it can't.
 
     private const uint CREATE_SUSPENDED = 0x4;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x400;
@@ -502,10 +469,9 @@ public static class PkChildProcessJob
     [DllImport("kernel32.dll")]
     private static extern uint GetConsoleOutputCP();
 
-    // .NET's process-start lock: a plain object (5.1, 7.6) is held with
-    // Monitor; a System.Threading.Lock (where newer .NET is moving its locks)
-    // through its own Enter/Exit, by reflection since 5.1 has no such type.
-    // Monitor on a Lock wouldn't keep out its Enter, hence the type check.
+    // .NET's process-start lock: a plain object (5.1, 7.6) through Monitor, a
+    // System.Threading.Lock through its own Enter/Exit, by reflection (5.1 has
+    // no such type).
     private sealed class StartLock
     {
         public readonly string Kind;
@@ -607,11 +573,9 @@ public static class PkChildProcessJob
     public static bool TestFailSetup = false;
     public static bool TestFailReaders = false;
 
-    // How programs start here, for Initialize-ParallelKit: "CreatedInJob"
-    // (TryStart), "AddedToJob" (Process.Start, then the job: no usable start
-    // lock, or the harness switch), or "NoJob" (the job couldn't be set up,
-    // so nothing is cleaned up on a kill). A single start can still fall back
-    // from CreatedInJob when its setup fails; that warns.
+    // How programs start, for Initialize-ParallelKit: CreatedInJob (TryStart),
+    // AddedToJob (Process.Start, then the job) or NoJob (no cleanup on a kill).
+    // One start can still fall back, with a warning.
     public static string StartMode
     {
         get
@@ -626,10 +590,8 @@ public static class PkChildProcessJob
     private static int _fallbackWarned = 0;
     public static bool ClaimFallbackWarning() { return Interlocked.Exchange(ref _fallbackWarned, 1) == 0; }
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
-    // The same, once each, for a Job Object that couldn't be set up when
-    // first needed, for a running program Windows wouldn't add to it, for
-    // -KillTreeOnExit on a program without a tree job, and for a tree job
-    // Windows wouldn't end (after a kill, or for -KillTreeOnExit).
+    // The same, once each: no Job Object, a program Windows wouldn't add to it,
+    // -KillTreeOnExit without a tree job, and a tree job Windows wouldn't end.
     private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0, _killTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }
@@ -640,11 +602,9 @@ public static class PkChildProcessJob
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
 
-    // The 8.3 short form of a full path, or null when it has none that differs:
-    // the path doesn't exist, isn't rooted, or the volume doesn't make short
-    // names. Asked with the \\?\ prefix, which works past 260 characters on
-    // both runtimes (without it, PowerShell 7 fails there); the answer comes
-    // back without it, since CreateProcess refuses a prefixed program path.
+    // A full path's 8.3 short form, or null if it has none that differs. Asked
+    // with the \\?\ prefix (needed past 260 characters on 7), answered without
+    // it, since CreateProcess refuses a prefixed program path.
     public static string GetShortPath(string path)
     {
         if (string.IsNullOrEmpty(path)) { return null; }
@@ -713,12 +673,10 @@ public static class PkChildProcessJob
         return nul;
     }
 
-    // Starts the program in the job, or returns null when it can't do that
-    // safely: the caller then uses Process.Start and Assign. fallbackReason
-    // says why, for the caller's one-time warning; it stays null where no
-    // warning is due (no job, which has its own; the harness switch). Throws
-    // Win32Exception when Windows refuses to create the program, as
-    // Process.Start does. encoding null: the console's output code page.
+    // Starts the program in the job, or returns null when it can't safely (the
+    // caller then uses Process.Start and Assign), with fallbackReason for the
+    // one-time warning. Throws Win32Exception as Process.Start does. encoding
+    // null: the console's code page.
     public static PkStartedProcess TryStart(string fileName, string arguments, string workingDirectory, Encoding encoding, bool inheritStdin, out string fallbackReason)
     {
         fallbackReason = null;
@@ -753,10 +711,9 @@ public static class PkChildProcessJob
                     CreateOutputPipe(out outRead, out outWrite);
                     CreateOutputPipe(out errRead, out errWrite);
 
-                    // NUL, so a program that reads its input gets the end of it
-                    // at once. Or, asked for, PowerShell's own as Process.Start
-                    // passes it: listed only if inheritable, the only case the
-                    // child could use it.
+                    // NUL, so a program reading its input gets the end at once;
+                    // or, asked for, PowerShell's own, listed only if
+                    // inheritable.
                     bool stdinInherit = true;
                     if (inheritStdin)
                     {
@@ -814,10 +771,9 @@ public static class PkChildProcessJob
                 if (started) { started = CreateProcess(null, commandLine, IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, dir, ref si, out pi); }
                 if (!started && jobCount == 2)
                 {
-                    // Once more without the tree job, in case that's what Windows
-                    // refused (nesting it): the program still starts, and a kill
-                    // then uses taskkill. A program that can't start at all fails
-                    // again, with its own error.
+                    // Once more without the tree job, in case nesting it is
+                    // what Windows refused; a program that can't start fails
+                    // again with its own error.
                     DeleteProcThreadAttributeList(attrList); attrReady = false;
                     CloseHandle(treeJob); treeJob = IntPtr.Zero; jobCount = 1;
                     int retryError = SetStartAttributes(attrList, attrSize, handleArr, handleCount, jobArr, jobCount);

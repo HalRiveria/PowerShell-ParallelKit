@@ -1718,8 +1718,8 @@ $cleanup = $null
 try { $cleanup = Invoke-PkProcessWithTimeout -FilePath $pingExe -Arguments '-n 3 127.0.0.1' -IgnoreAbort } catch { }
 Test-Assert ($null -ne $cleanup -and $cleanup.ExitCode -eq 0) "-IgnoreAbort lets a cleanup program run to the end during an abort"
 
-# A program quick enough to finish before the abort was looked at used to run.
-# Each writes a file, so a run leaves a trace.
+# A program quick enough to finish before the abort is looked at mustn't run:
+# each writes a file, so a run leaves a trace.
 $quickDir = Join-Path $env:TEMP ("pk-harness-quick-" + $PID)
 $null = New-Item -ItemType Directory -Force -Path $quickDir
 $quickError = $null
@@ -5360,9 +5360,8 @@ Write-Host ""
 # ==============================================================================
 if (Test-HarnessSection 'BB' "a job waiting for its output doesn't hold up the others") {
 # Each held command's cmd exits at once and leaves a ping holding its output
-# for a few seconds, so its output ends well inside the stream timeout. The
-# wait for it used to run inside -JobFinalize, on the dispatch loop's own
-# thread: no other job was polled, started, timed or stopped meanwhile.
+# for a few seconds, well inside the stream timeout. Other jobs must be
+# polled, started, timed and stopped while it waits.
 Reset-Harness
 try {
     # Two slots: one job waits about 6 s for its output while four 1 s
@@ -5428,8 +5427,7 @@ Write-Host ""
 if (Test-HarnessSection 'BC' "up-front checks: mandatory worker parameters, a code page as a string") {
 Reset-Harness
 # A job that leaves out a mandatory parameter is refused before anything
-# starts, like a key the worker doesn't declare. It used to run, fail in
-# binding, and land in Errors.
+# starts, like a key the worker doesn't declare.
 $bcRan = [System.Collections.Generic.List[object]]::new()
 $bcError = $null
 try {
@@ -5536,10 +5534,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BD' "-StreamTimeoutMs on the batch and the dispatcher") {
-# The wait for held output was fixed at 15 s in both, and since the wait
-# moved into the dispatcher's default poll, a shorter -StreamTimeoutMs passed
-# to Complete-PkProcess in -JobFinalize no longer shortened it. Each held
-# command leaves a ping (-w 4321, BB's helpers) holding its output for 8 s.
+# -StreamTimeoutMs sets the wait for held output in both, also when passed
+# to Complete-PkProcess in -JobFinalize. Each held command leaves a ping
+# (-w 4321, BB's helpers) holding its output for 8 s.
 Reset-Harness
 function Invoke-HarnessHeldDispatch {
     param([int]$StreamTimeoutMs, $FinalizeTimeoutMs)

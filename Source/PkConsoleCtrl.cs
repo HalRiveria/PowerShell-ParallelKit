@@ -23,10 +23,9 @@ public static class PkConsoleCtrl
     public static readonly ManualResetEventSlim DrainComplete = new ManualResetEventSlim(false);
     public static int DrainWaitMs = 65000;
 
-    // Ctrl+C presses: the first starts the abort, the next skips the drain
-    // (force-stops running jobs now), the one after that is let through to
-    // PowerShell, which stops the script. A press within SkipDebounceMs of
-    // the last counted one is a double tap or key repeat, and is ignored.
+    // Ctrl+C presses: the first starts the abort, the second skips the drain,
+    // the third goes to PowerShell. A press within SkipDebounceMs of the last
+    // counted one is ignored.
     public static volatile bool SkipDrain = false;
     public static volatile string PressedKey = null;   // "Ctrl+C" / "Ctrl+Break" once a press started the abort
     public static int SkipDebounceMs = 1000;
