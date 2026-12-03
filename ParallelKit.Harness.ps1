@@ -5324,6 +5324,42 @@ $bcJob = [hashtable]::new(); $bcJob['name'] = 'a'
 $bcOut = $null; $bcError = $null
 try { $bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(,$bcJob) -WorkerScript { param([Parameter(Mandatory)][string]$Name) $Name } } catch { $bcError = [string]$_ }
 Test-Assert ($null -eq $bcError -and $null -ne $bcOut -and $bcOut.Errors.Count -eq 0) ("a mandatory parameter supplied in another case, in a case-sensitive hashtable, isn't counted as missing (" + $bcError + ")")
+# A case-sensitive job's own 'canceltoken' is its CancelToken, as binding
+# would have it: the kit doesn't put its own in its place. The caller's token
+# here is cancelled, so the worker can tell which one it got.
+$bcMine = [System.Threading.CancellationTokenSource]::new(); $bcMine.Cancel()
+$bcTokenWorker = { param($Id, $CancelToken) $CancelToken.IsCancellationRequested }
+$bcJob = [hashtable]::new(); $bcJob['canceltoken'] = $bcMine.Token; $bcJob['Id'] = 1
+$bcSeen = [System.Collections.Generic.List[object]]::new(); $bcError = $null
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(,$bcJob) -WorkerScript $bcTokenWorker -ResultHandler { param($r) $bcSeen.Add($r) }.GetNewClosure() } catch { $bcError = [string]$_ }
+Test-Assert ($null -eq $bcError -and $bcSeen.Count -eq 1 -and $bcSeen[0] -eq $true) ("-JobParams: a case-sensitive job's 'canceltoken' reaches the worker, not the kit's token (got the caller's: " + ($bcSeen -join ',') + "; " + $bcError + ")")
+$bcGiven = @{ N = 0 }
+$bcSeen = [System.Collections.Generic.List[object]]::new(); $bcError = $null
+try {
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -WorkerScript $bcTokenWorker -ResultHandler { param($r) $bcSeen.Add($r) }.GetNewClosure() -NextJobProvider {
+        if ($bcGiven.N -ge 1) { return $null }
+        $bcGiven.N++; $j = [hashtable]::new(); $j['canceltoken'] = $bcMine.Token; $j['Id'] = 2; return $j
+    }.GetNewClosure()
+} catch { $bcError = [string]$_ }
+Test-Assert ($null -eq $bcError -and $bcSeen.Count -eq 1 -and $bcSeen[0] -eq $true) ("-NextJobProvider: the same (got the caller's: " + ($bcSeen -join ',') + "; " + $bcError + ")")
+$bcMine.Dispose()
+# Two keys differing only in case would collapse into one in the worker, the
+# later silently winning: refused, naming both.
+$bcJob = [hashtable]::new(); $bcJob['Id'] = 1; $bcJob['id'] = 2
+$bcRan = [System.Collections.Generic.List[object]]::new(); $bcError = $null
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 0 }, $bcJob) -WorkerScript { param($Id) $Id } -ResultHandler { param($r) $bcRan.Add($r) }.GetNewClosure() } catch { $bcError = [string]$_ }
+Test-Assert ($bcError -match "job 1 supplies '(Id|id)' and '(Id|id)', which differ only in case" -and $bcError -match 'Nothing was started' -and $bcRan.Count -eq 0) ("-JobParams: a case-sensitive job with 'Id' and 'id' is refused before anything starts (" + $bcError + "; ran " + $bcRan.Count + ")")
+$bcGiven = @{ N = 0 }
+$bcRan = [System.Collections.Generic.List[object]]::new(); $bcError = $null
+try {
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -WorkerScript { param($Id) $Id } -ResultHandler { param($r) $bcRan.Add($r) }.GetNewClosure() -NextJobProvider {
+        $bcGiven.N++
+        if ($bcGiven.N -eq 1) { return @{ Id = 0 } }
+        if ($bcGiven.N -eq 2) { $j = [hashtable]::new(); $j['Id'] = 1; $j['id'] = 2; return $j }
+        return $null
+    }.GetNewClosure()
+} catch { $bcError = [string]$_ }
+Test-Assert ($bcError -match "a job from -NextJobProvider supplies '(Id|id)' and '(Id|id)', which differ only in case" -and ($bcRan -join ',') -eq '0') ("-NextJobProvider: the same, refused as it arrives (" + $bcError + "; ran " + ($bcRan -join ',') + ")")
 # Not refused: a mandatory CancelToken (the kit supplies it), Mandatory =
 # $false, and parameter sets (which parameters are needed depends on the set).
 $bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ Id = 1 }) -WorkerScript { param([Parameter(Mandatory)][System.Threading.CancellationToken]$CancelToken, [Parameter(Mandatory = $false)]$Opt, $Id) $Id }

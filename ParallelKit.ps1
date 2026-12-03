@@ -3864,6 +3864,10 @@ function Invoke-PkRunspaceBatch {
     # A fixed list can be checked before a single worker starts.
     if ($null -ne $JobParams) {
         for ($jobIndex = 0; $jobIndex -lt $JobParams.Count; $jobIndex++) {
+            $caseKeys = Get-PkCaseDuplicateJobKey -Job $JobParams[$jobIndex]
+            if ($null -ne $caseKeys) {
+                throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " supplies " + $caseKeys + ", which differ only in case. Parameter names don't, so the worker would get only one of them. Keep one. Nothing was started.")
+            }
             foreach ($key in $JobParams[$jobIndex].Keys) {
                 if (-not $declaredParams.Contains([string]$key)) {
                     throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it. Nothing was started.")
@@ -4002,13 +4006,22 @@ function Invoke-PkRunspaceBatch {
                     if ($null -ne $sbKey) { throw (Get-PkScriptBlockJobMessage -Job "a job from -NextJobProvider" -Key $sbKey) }
                 }
 
-                $ps = [PowerShell]::Create()
-                $ps.RunspacePool = $pool
                 $jobValues = @{}
                 foreach ($key in $nextJob.Keys) { $jobValues[$key] = $nextJob[$key] }
-                if ($declaredParams.Contains('CancelToken') -and -not $nextJob.ContainsKey('CancelToken')) {
+                # $jobValues is case-insensitive, like binding: fewer keys than
+                # the job means a case-sensitive [hashtable]::new() job had two
+                # differing only in case (a -JobParams job's were refused before
+                # the run).
+                if ($jobValues.Count -ne $nextJob.Count) {
+                    throw ("Invoke-PkRunspaceBatch: a job from -NextJobProvider supplies " + (Get-PkCaseDuplicateJobKey -Job $nextJob) + ", which differ only in case. Parameter names don't, so the worker would get only one of them. Keep one.")
+                }
+                # And read here, not on the job, so a case-sensitive job's
+                # 'canceltoken' counts as its own.
+                if ($declaredParams.Contains('CancelToken') -and -not $jobValues.ContainsKey('CancelToken')) {
                     $jobValues['CancelToken'] = $Cts.Token
                 }
+                $ps = [PowerShell]::Create()
+                $ps.RunspacePool = $pool
                 $jobLocation = ""
                 if ([System.IO.Directory]::Exists($workerLocation)) { $jobLocation = $workerLocation }
                 # A local scope too, so variables a job sets (preference
@@ -4192,6 +4205,21 @@ function Get-PkCommandKind {
     }
     if ($found) { return 'Other' }
     return 'UnloadableModuleFunction'
+}
+
+function Get-PkCaseDuplicateJobKey {
+    # Two keys of a job hashtable that differ only in case, as "'Id' and
+    # 'id'", else $null. Only a case-sensitive [hashtable]::new() can hold
+    # them; the worker's copy is case-insensitive, like parameter binding, so
+    # they'd collapse into one, the later silently winning.
+    param([Parameter(Mandatory)][hashtable]$Job)
+    $seen = @{}
+    foreach ($key in $Job.Keys) {
+        $name = [string]$key
+        if ($seen.ContainsKey($name)) { return ("'" + $seen[$name] + "' and '" + $name + "'") }
+        $seen[$name] = $name
+    }
+    return $null
 }
 
 function Get-PkScriptBlockJobKey {
