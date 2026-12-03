@@ -292,8 +292,11 @@ public sealed class PkStreamReadTask : Task<string>
         public volatile bool ReaderClosed;
         // The cap's tail: the last chars read, a ring once it's full. It
         // grows with the output, so a cap costs nothing until output reaches
-        // it. _tailCap is 0 with no cap.
-        private readonly int _headCap, _tailCap;
+        // it. _tailCap is 0 with no cap. A head that turns away a pair's
+        // first half gives the tail its slot, before the tail is allocated,
+        // so output that fits the cap is kept whole.
+        private readonly int _headCap;
+        private int _tailCap;
         private bool _headFull;
         private char[] _tail;
         private int _tailStart, _tailCount;
@@ -334,8 +337,9 @@ public sealed class PkStreamReadTask : Task<string>
                 if (take == _headCap - _text.Length)
                 {
                     _headFull = true;
-                    // The head never ends on the first half of a surrogate pair.
-                    if (take > 0 && Char.IsHighSurrogate(chunk[take - 1])) { take--; }
+                    // The head never ends on the first half of a surrogate
+                    // pair: that half goes to the tail, and its slot too.
+                    if (take > 0 && Char.IsHighSurrogate(chunk[take - 1])) { take--; _tailCap++; }
                 }
                 _text.Append(chunk, 0, take);
                 i = take;
