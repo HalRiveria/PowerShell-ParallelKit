@@ -278,7 +278,10 @@ public static class PkChildProcessJob
     }
 
     // Kills every process in the program's tree job. False if it has none,
-    // or Windows refused: the caller then uses taskkill.
+    // or Windows refused: the caller then uses taskkill. The job stays open
+    // until ReleaseTree (Complete-PkProcess, or the kit's own kill paths) or
+    // garbage collection, so a second KillTree, as -KillTreeOnExit makes
+    // after a time-limit kill or a force-stop, ends an empty job and succeeds.
     public static bool KillTree(Process process)
     {
         if (process == null) { return false; }
@@ -292,8 +295,6 @@ public static class PkChildProcessJob
         }
         catch (ObjectDisposedException) { return false; }   // released meanwhile: taskkill instead
         finally { if (added) { j.DangerousRelease(); } }
-        // The tree is gone: its job's handle can go now rather than with the Process.
-        if (ended) { ReleaseTree(process); }
         return ended;
     }
 

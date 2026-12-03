@@ -520,7 +520,10 @@ public static class PkChildProcessJob
     }
 
     // Kills every process in the program's tree job. False if it has none,
-    // or Windows refused: the caller then uses taskkill.
+    // or Windows refused: the caller then uses taskkill. The job stays open
+    // until ReleaseTree (Complete-PkProcess, or the kit's own kill paths) or
+    // garbage collection, so a second KillTree, as -KillTreeOnExit makes
+    // after a time-limit kill or a force-stop, ends an empty job and succeeds.
     public static bool KillTree(Process process)
     {
         if (process == null) { return false; }
@@ -534,8 +537,6 @@ public static class PkChildProcessJob
         }
         catch (ObjectDisposedException) { return false; }   // released meanwhile: taskkill instead
         finally { if (added) { j.DangerousRelease(); } }
-        // The tree is gone: its job's handle can go now rather than with the Process.
-        if (ended) { ReleaseTree(process); }
         return ended;
     }
 
@@ -2003,6 +2004,9 @@ function Stop-PkJobProcess {
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
     foreach ($job in $Jobs) { if ($job['KillTree']) { try { Stop-PkExitedJobTree -Job $job } catch { } } }  # best effort, as above
+    # The kills are done: the tree jobs' handles can go now, not at garbage
+    # collection (KillTree leaves them open, and these jobs aren't completed).
+    foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { try { [PkChildProcessJob]::ReleaseTree($job['Proc']) } catch { } } }  # nothing to report
 }
 
 function Get-PkJobTimeLimit {
@@ -2385,6 +2389,9 @@ function Invoke-PkProcessWithTimeout {
         try { if (-not $job['Proc'].HasExited) { $null = Stop-PkProcessTree -Process $job['Proc'] } } catch { }
         # Stopped between the program's exit and Complete-PkProcess. As above.
         try { if ($job['KillTree']) { Stop-PkExitedJobTree -Job $job } } catch { }
+        # Its tree job's handle, when a kill (which leaves it open) came
+        # instead of Complete-PkProcess, which closes it.
+        try { [PkChildProcessJob]::ReleaseTree($job['Proc']) } catch { }   # nothing to report
         $job['Proc'].Dispose()
     }
 }
