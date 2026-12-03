@@ -6266,6 +6266,38 @@ try {
         Test-Assert ($bjOk -and $bjLeft.Count -eq 0 -and $bjTreeWarn.Count -eq 0) ($bjCase.Name + " with -KillTreeOnExit kills the program and doesn't warn about its tree (as expected: " + $bjOk + ", pings left " + $bjLeft.Count + ", " + $bjTreeWarn.Count + " warning(s): " + (@($bjTreeWarn | ForEach-Object { $_.Message }) -join ' | ') + ")")
     }
 
+    # A kill whose tree job Windows won't end (TestFailTerminate) falls back to
+    # taskkill /T, which misses a child whose parent has exited: that's warned
+    # about, once. The program runs on; a child of it starts the tagged ping
+    # through a .cmd and exits at once. Without the refusal, nothing is left.
+    $bjOrphanCmd = Join-Path $env:TEMP ('pk-harness-bj-' + $PID + '.cmd')
+    [System.IO.File]::WriteAllText($bjOrphanCmd, "@start `"`" /b ping -n 30 -w 4330 127.0.0.1 >nul`r`n")
+    $bjOrphan = '/d /c start "" /b cmd /d /c "' + $bjOrphanCmd + '" & ping -n 30 127.0.0.1 >nul'
+    $bjOrphanCases = @(
+        @{ Name = 'a time-limit kill'; Run = { $r = Invoke-HarnessTreeDispatch @{ TimeoutSeconds = 2; StreamTimeoutMs = 500 } @{} $bjOrphan } }
+        @{ Name = "an abort's force-stop"; Run = { $bjTicks = @{ N = 0 }; $r = Invoke-HarnessTreeDispatch @{ AbortTimeoutSeconds = 0; StreamTimeoutMs = 500; PollCallback = { param($x) $bjTicks.N++; if ($bjTicks.N -eq 20) { Request-PkAbort } }.GetNewClosure() } @{} $bjOrphan; Reset-PkAbortState } }
+        @{ Name = "Invoke-PkProcessWithTimeout's limit"; Run = { try { $null = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $bjOrphan -TimeoutMs 2000 -StreamTimeoutMs 500 } catch { } } }
+    )
+    try {
+        foreach ($bjCase in $bjOrphanCases) {
+            foreach ($bjRefuse in $false, $true) {
+                Reset-Harness
+                [PkChildProcessJob]::TestResetJobWarnings()
+                [PkChildProcessJob]::TestFailTerminate = $bjRefuse
+                try { $null = & $bjCase.Run } finally { [PkChildProcessJob]::TestFailTerminate = $false; Reset-PkAbortState }
+                Start-Sleep -Milliseconds 500
+                $bjLeft = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w 4330 %'")
+                foreach ($p in $bjLeft) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+                $bjWarn = @($script:messages | Where-Object { $_.Level -eq 'Warn' -and $_.Message -like "*Killing process * may have left what it started running*" })
+                if ($bjRefuse) {
+                    Test-Assert ($bjLeft.Count -eq 1 -and $bjWarn.Count -eq 1) ($bjCase.Name + " whose tree job Windows won't end says what may still be running, once (pings left " + $bjLeft.Count + ", " + $bjWarn.Count + " warning(s))")
+                } else {
+                    Test-Assert ($bjLeft.Count -eq 0 -and $bjWarn.Count -eq 0) ($bjCase.Name + " ends a child whose parent has exited, through the tree job (pings left " + $bjLeft.Count + ", " + $bjWarn.Count + " warning(s))")
+                }
+            }
+        }
+    } finally { Remove-Item -LiteralPath $bjOrphanCmd -ErrorAction SilentlyContinue }
+
     # A force-stop: the program has exited, but the caller's poll never says
     # done, so neither the poll nor Complete-PkProcess kills what it left.
     Reset-Harness

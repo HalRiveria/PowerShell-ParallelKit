@@ -627,9 +627,9 @@ public static class PkChildProcessJob
     public static bool ClaimFallbackWarning() { return Interlocked.Exchange(ref _fallbackWarned, 1) == 0; }
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
     // The same, once each, for a Job Object that couldn't be set up when
-    // first needed, for a running program Windows wouldn't add to it, and for
-    // -KillTreeOnExit on a program without a tree job, or whose tree job
-    // Windows wouldn't end.
+    // first needed, for a running program Windows wouldn't add to it, for
+    // -KillTreeOnExit on a program without a tree job, and for a tree job
+    // Windows wouldn't end (after a kill, or for -KillTreeOnExit).
     private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0, _killTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }

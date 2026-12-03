@@ -871,9 +871,9 @@ public static class PkChildProcessJob
     public static bool ClaimFallbackWarning() { return Interlocked.Exchange(ref _fallbackWarned, 1) == 0; }
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
     // The same, once each, for a Job Object that couldn't be set up when
-    // first needed, for a running program Windows wouldn't add to it, and for
-    // -KillTreeOnExit on a program without a tree job, or whose tree job
-    // Windows wouldn't end.
+    // first needed, for a running program Windows wouldn't add to it, for
+    // -KillTreeOnExit on a program without a tree job, and for a tree job
+    // Windows wouldn't end (after a kill, or for -KillTreeOnExit).
     private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0, _killTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }
@@ -2079,7 +2079,13 @@ function Stop-PkJobProcess {
     # exited; with -KillTreeOnExit, what that left running goes as well.
     param([System.Collections.Generic.List[hashtable]]$Jobs)
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
+    $running = @(foreach ($p in $procs) { if ($p.HasExited -eq $false) { $p } })
     try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
+    # Each killed program's tree job again, as Stop-PkProgramTree does after a
+    # kill: a second KillTree fails only if Windows won't end it.
+    foreach ($p in $running) {
+        try { if ([PkChildProcessJob]::HasTree($p) -and -not [PkChildProcessJob]::KillTree($p)) { Write-PkKillTreeWarning -ProcessId $p.Id -Why 'a force-stop' } } catch { }  # best effort, as above
+    }
     foreach ($job in $Jobs) { if ($job['KillTree']) { try { Stop-PkExitedJobTree -Job $job } catch { } } }  # best effort, as above
     # The kills are done: the tree jobs' handles can go now, not at garbage
     # collection (KillTree leaves them open, and these jobs aren't completed).
@@ -2143,8 +2149,9 @@ function Stop-PkTimedOutJob {
     # pass, and a program that can't be killed would start a taskkill each time.
     $Job['TimeLimit'] = 0
     $stopped = Stop-PkProgramTree -Process $proc
-    if ($stopped -eq 'Killed') {
+    if ($stopped -eq 'Killed' -or $stopped -eq 'Refused') {
         $Job['TimedOut'] = $true
+        if ($stopped -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $proc.Id -Why 'its time limit' }
     } elseif ($stopped -eq 'NotKilled' -or $stopped -eq 'Unknown') {
         Write-PkMessage ("ProcessDispatch: a job passed its time limit, but its program (process " + $proc.Id + ") couldn't be stopped. It holds its slot until it exits.") -Level Warn
     }
@@ -2162,10 +2169,10 @@ function Stop-PkProgramTree {
     # job, since taskkill /T finds children through their parent. Returns
     # Killed (it was running, and this call ended it), NotKilled (it's still
     # running), Unknown (its state can't be read: never started, or
-    # disposed), Exited (it had exited), or, with -Leftovers, NoTree or Refused
-    # when what it started may still be running: it had exited and has no
-    # tree job, or Windows wouldn't end its tree job. Otherwise -Leftovers
-    # has ended what it started too.
+    # disposed), Exited (it had exited), Refused (Windows wouldn't end its
+    # tree job, after a kill or with -Leftovers) or, with -Leftovers, NoTree
+    # (it had exited and has no tree job): what it started may still be
+    # running then. Otherwise -Leftovers has ended what it started too.
     param([Parameter(Mandatory)][System.Diagnostics.Process]$Process, [switch]$Leftovers)
     # A Process never started, or disposed, reads $null here (no throw): it
     # can't be read or killed by its handle. Its tree job still works.
@@ -2180,7 +2187,7 @@ function Stop-PkProgramTree {
     }
     $done = 'Exited'
     if ($killed) { $done = 'Killed' }
-    if (-not $Leftovers) { return $done }
+    if (-not $killed -and -not $Leftovers) { return $done }
     # Through the tree job even after a kill: if Windows wouldn't end it,
     # Stop-PkProcessTree's taskkill /T got the program but can miss what it
     # started. A second KillTree ends an empty job, so it fails only then.
@@ -2218,6 +2225,14 @@ function Stop-PkFailedStartTree {
         'NoTree'    { return ($name + " had ended, and it has no Job Object of its own, so what it started may still be running.") }
     }
     return ''
+}
+
+function Write-PkKillTreeWarning {
+    # A kill whose tree job Windows wouldn't end. Once per session, shared with
+    # -KillTreeOnExit's warning for the same refusal (Stop-PkExitedJobTree).
+    param([int]$ProcessId, [string]$Why)
+    if (-not [PkChildProcessJob]::ClaimKillTreeWarning()) { return }
+    Write-PkMessage ("[WARNING] Killing process " + $ProcessId + " (" + $Why + ") may have left what it started running: Windows wouldn't end the program's own Job Object. It still ends when PowerShell does. Shown once.") -Level Warn
 }
 
 function Stop-PkExitedJobTree {
@@ -2521,7 +2536,7 @@ function Invoke-PkProcessWithTimeout {
             if (-not $exited -and -not $IgnoreAbort -and ((Test-PkAbortSignal) -or (Test-PkCancelRequested))) { $stopWhy = "was stopped because the run is being aborted"; break }
         }
         if (-not $exited) {
-            try { $null = Stop-PkProgramTree -Process $job['Proc'] } catch { }   # best effort - the throw below still reports why
+            try { if ((Stop-PkProgramTree -Process $job['Proc']) -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $job['Proc'].Id -Why $(if ($remainingMs -le 0) { 'its time limit' } else { 'an abort' }) } } catch { }   # best effort - the throw below still reports why
             # Let the output reads finish (the kill closes their pipes) before
             # the process is disposed under them. Bounded; a read error doesn't
             # matter here.
@@ -3609,7 +3624,7 @@ function Get-PkWorkerSafeFunctionName {
     return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArgumentList', 'Stop-PkJobProcess', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
              'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJob', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
              'Invoke-PkProcessDispatch', 'Invoke-PkProcessDispatchCore', 'Invoke-PkProcessBatch',
-             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'Stop-PkProgramTree', 'Stop-PkFailedStartTree', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
+             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'Stop-PkProgramTree', 'Stop-PkFailedStartTree', 'Write-PkKillTreeWarning', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
 }
 
 function Get-PkHandlerParamCount {
