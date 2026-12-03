@@ -3734,8 +3734,18 @@ function Invoke-PkRunspaceBatch {
     # it out.
     $mandatoryParams = [System.Collections.Generic.List[string]]::new()
     $hasParameterSets = $false
-    if ($null -ne $WorkerScript.Ast.ParamBlock) {
-        foreach ($workerParam in $WorkerScript.Ast.ParamBlock.Parameters) {
+    # A function's own scriptblock (${function:Name}) has the function as its
+    # Ast: its parameters are in function f($a) or in its body's param()
+    # block, as Get-PkHandlerParamCount reads them.
+    $workerAst = $WorkerScript.Ast
+    $workerParamList = $null
+    if ($workerAst -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+        if ($null -ne $workerAst.Parameters) { $workerParamList = $workerAst.Parameters }
+        $workerAst = $workerAst.Body
+    }
+    if ($null -eq $workerParamList -and $null -ne $workerAst.ParamBlock) { $workerParamList = $workerAst.ParamBlock.Parameters }
+    if ($null -ne $workerParamList) {
+        foreach ($workerParam in $workerParamList) {
             $null = $declaredParams.Add($workerParam.Name.VariablePath.UserPath)
             $isMandatory = $false
             foreach ($paramAttr in $workerParam.Attributes) {
@@ -4381,7 +4391,11 @@ function Test-PkWorkerSafetyCore {
             # A function defined inside the worker script is in the same
             # position as a shared one: called from a closure, its $script:
             # can read as empty.
-            foreach ($innerFn in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $scriptVarScopes.Add($innerFn.Body) }
+            # Not the worker itself when it's a function (${function:Name}):
+            # its body is the worker's top level.
+            foreach ($innerFn in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                if (-not [object]::ReferenceEquals($innerFn, $ast)) { $scriptVarScopes.Add($innerFn.Body) }
+            }
         } else {
             $scriptVarScopes.Add($ast)
         }
