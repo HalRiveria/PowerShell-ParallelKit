@@ -180,11 +180,14 @@ $beat = 'PK_BEAT'
 $limit = [TimeSpan]::FromMinutes(PK_MINUTES)
 function Write-WatchdogLine([string]$Text) { [Console]::Out.WriteLine('  ' + $Text); [Console]::Out.Flush() }
 while (-not $harness.WaitForExit(5000)) {
-    # Gone once the harness is done; it may still be exiting.
-    if (-not [System.IO.File]::Exists($beat)) { continue }
-    if (([DateTime]::UtcNow - [System.IO.File]::GetLastWriteTimeUtc($beat)) -lt $limit) { continue }
+    # The harness removes the file when it's done; a missing file reads as
+    # written in 1601.
+    $written = [System.IO.File]::GetLastWriteTimeUtc($beat)
+    if ($written.Year -lt 2000 -or ([DateTime]::UtcNow - $written) -lt $limit) { continue }
+    $last = '(unreadable)'
+    try { $last = [System.IO.File]::ReadAllText($beat) } catch { }   # removed just now: the dump still matters more
     $dump = Join-Path 'PK_DUMPDIR' ('harness-' + $harness.Id + '.dmp')
-    Write-WatchdogLine ('[FAIL] watchdog: no assertion for PK_MINUTES minute(s), so the harness is taken to have hung. The last one: ' + [System.IO.File]::ReadAllText($beat))
+    Write-WatchdogLine ('[FAIL] watchdog: no assertion for PK_MINUTES minute(s), so the harness is taken to have hung. The last one: ' + $last)
     Write-WatchdogLine ('watchdog: dumping the harness (PID ' + $harness.Id + ') to ' + $dump)
     $dumpError = Write-HarnessDump -Process $harness -Path $dump
     if ($dumpError) { Write-WatchdogLine ('watchdog: ' + $dumpError) }

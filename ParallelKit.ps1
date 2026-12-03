@@ -1993,14 +1993,14 @@ function Stop-PkJobProcess {
     # The dispatcher's force-stop: every running job's tree in one
     # Stop-PkProcessTree call (one taskkill), then, with -KillTreeOnExit, what
     # an exited program left. A .Proc that isn't a Process is skipped.
-    param([System.Collections.Generic.List[hashtable]]$Jobs)
+    param([System.Collections.Generic.List[hashtable]]$Jobs, [string]$Why = 'a force-stop')
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     $running = @(foreach ($p in $procs) { if ($p.HasExited -eq $false) { $p } })
     try { $null = Stop-PkProcessTree -Process @($procs) } catch { }  # best effort; each job is still waited on and disposed after
     # Each killed program's tree job again, as Stop-PkProgramTree does after a
     # kill: a second KillTree fails only if Windows won't end it.
     foreach ($p in $running) {
-        try { if ([PkChildProcessJob]::HasTree($p) -and -not [PkChildProcessJob]::KillTree($p)) { Write-PkKillTreeWarning -ProcessId $p.Id -Why 'a force-stop' } } catch { }  # best effort, as above
+        try { if ([PkChildProcessJob]::HasTree($p) -and -not [PkChildProcessJob]::KillTree($p)) { Write-PkKillTreeWarning -ProcessId $p.Id -Why $Why } } catch { }  # best effort, as above
     }
     foreach ($job in $Jobs) { if ($job['KillTree']) { try { Stop-PkExitedJobTree -Job $job } catch { } } }  # best effort, as above
     # The kills are done: the tree jobs' handles can go now, not at garbage
@@ -2072,8 +2072,8 @@ function Stop-PkProgramTree {
     # Ends one program (Stop-PkProcessTree), checks its tree job after a kill,
     # and with -Leftovers ends what an exited one left. Returns Killed,
     # NotKilled, Unknown (state unreadable), Exited, or Refused / NoTree when
-    # what it started may still be running. The force-stop's one batched kill is
-    # the exception.
+    # what it started may still be running. The force-stop kills in one batch
+    # instead, and Stop-PkJobProcess repeats this post-kill check.
     param([Parameter(Mandatory)][System.Diagnostics.Process]$Process, [switch]$Leftovers)
     # A Process never started, or disposed, reads $null here (no throw): it
     # can't be read or killed by its handle. Its tree job still works.
@@ -2412,10 +2412,13 @@ function Invoke-PkProcessWithTimeout {
             if (-not $exited -and -not $IgnoreAbort -and ((Test-PkAbortSignal) -or (Test-PkCancelRequested))) { $stopWhy = "was stopped because the run is being aborted"; break }
         }
         if (-not $exited) {
-            try { if ((Stop-PkProgramTree -Process $job['Proc']) -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $job['Proc'].Id -Why $(if ($remainingMs -le 0) { 'its time limit' } else { 'an abort' }) } } catch { }   # best effort - the throw below still reports why
+            $stopped = 'Killed'
+            try { $stopped = Stop-PkProgramTree -Process $job['Proc'] } catch { }   # best effort - the throw below still reports why
+            if ($stopped -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $job['Proc'].Id -Why $(if ($remainingMs -le 0) { 'its time limit' } else { 'an abort' }) }
             # Let the reads finish (the kill closes their pipes) before the
             # process is disposed. Bounded.
             try { $null = [System.Threading.Tasks.Task]::WaitAll(@($job['StdoutTask'], $job['StderrTask']), 500) } catch { }
+            if ($stopped -eq 'NotKilled' -or $stopped -eq 'Unknown') { throw ("'" + $FilePath + "' " + $stopWhy + ", and couldn't be killed: process " + $job['Proc'].Id + " may still be running") }
             throw ("'" + $FilePath + "' " + $stopWhy + " - killed")
         }
         return Complete-PkProcess -Job $job -StreamTimeoutMs $StreamTimeoutMs
@@ -2424,7 +2427,7 @@ function Invoke-PkProcessWithTimeout {
         # running (PowerShell stopping the script skips catch blocks),
         # -KillTreeOnExit's leftovers, and the tree job's handle.
         $stopJobs = [System.Collections.Generic.List[hashtable]]::new(); $stopJobs.Add($job)
-        Stop-PkJobProcess -Jobs $stopJobs
+        Stop-PkJobProcess -Jobs $stopJobs -Why 'a stopped script'
         $job['Proc'].Dispose()
     }
 }
@@ -3204,12 +3207,15 @@ function Get-PkStartFailureCause {
     # the error code, since on 7 the exception's text varies by working
     # directory.
     param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$StartError)
+    $innermost = $StartError.Exception
     for ($e = $StartError.Exception; $null -ne $e; $e = $e.InnerException) {
         if ($e -is [System.ComponentModel.Win32Exception]) {
             return [System.ComponentModel.Win32Exception]::new($e.NativeErrorCode).Message.TrimEnd('.')
         }
+        $innermost = $e
     }
-    return [string]$StartError
+    # The innermost message: an outer one can name the process.
+    return $innermost.Message
 }
 
 function Invoke-PkProcessBatch {
