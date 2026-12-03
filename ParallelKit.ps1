@@ -2844,7 +2844,10 @@ function Invoke-PkProcessDispatchCore {
             if ([PkConsoleCtrl]::AbortRequested) { $null = Test-PkAbortSignal }
         }
 
-        while ($pkPending.Count -gt 0 -and (-not $pkCancelToken.IsCancellationRequested) -and `
+        # The abort flag per job too, so a Ctrl+C or a -JobStarter's abort
+        # starts no more on this pass; before the shared budget's Wait(0),
+        # which would take a slot.
+        while ($pkPending.Count -gt 0 -and (-not $pkCancelToken.IsCancellationRequested) -and (-not [PkConsoleCtrl]::AbortRequested) -and `
                $(if ($pkIsSharedBudget) { $pkMaxConcurrent.Wait(0) } else { $pkRunning.Count -lt $pkMaxConcurrent })) {
             $pkJob = $pkPending.Dequeue()
             try {

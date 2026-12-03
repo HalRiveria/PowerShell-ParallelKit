@@ -1005,6 +1005,24 @@ $d = Invoke-PkProcessDispatch -MaxConcurrent 3 -AbortTimeoutSeconds 5 `
     -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job } `
     -PollCallback { param($running) $ticks.Count++; if ($ticks.Count -eq 1) { Request-PkAbort } }.GetNewClosure()
 Test-Assert ($d.Aborted -and $starts.Count -eq 0) ("dispatch: a -PollCallback that requests an abort starts nothing more on that pass (started " + $starts.Count + " of 6)")
+Reset-Harness
+$starts = @{ Count = 0 }; $feed = @{ Given = $false }
+$d = Invoke-PkProcessDispatch -MaxConcurrent 3 -AbortTimeoutSeconds 5 `
+    -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure() `
+    -JobBuilder { param($g) return @(1..6 | ForEach-Object { @{ FilePath = $cmdExe; Arguments = '/c exit 0' } }) }.GetNewClosure() `
+    -JobStarter { param($job) $starts.Count++; if ($starts.Count -eq 1) { Request-PkAbort }; Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments'] }.GetNewClosure() `
+    -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job }
+Test-Assert ($d.Aborted -and $starts.Count -eq 1) ("dispatch: a -JobStarter that requests an abort starts nothing more after its own program (started " + $starts.Count + " of 6)")
+Reset-Harness
+$budget = [System.Threading.SemaphoreSlim]::new(3, 3)
+$starts = @{ Count = 0 }; $feed = @{ Given = $false }
+$d = Invoke-PkProcessDispatch -MaxConcurrent $budget -AbortTimeoutSeconds 5 `
+    -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure() `
+    -JobBuilder { param($g) return @(1..6 | ForEach-Object { @{ FilePath = $cmdExe; Arguments = '/c exit 0' } }) }.GetNewClosure() `
+    -JobStarter { param($job) $starts.Count++; if ($starts.Count -eq 1) { Request-PkAbort }; Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments'] }.GetNewClosure() `
+    -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job }
+Test-Assert ($d.Aborted -and $starts.Count -eq 1 -and $budget.CurrentCount -eq 3) ("and on a shared budget, without taking a slot it doesn't use (started " + $starts.Count + " of 6, " + $budget.CurrentCount + " of 3 slots free after)")
+$budget.Dispose()
 
 Reset-Harness
 $late = @{ Groups = 0; Aborting = $false; LateBuilds = 0 }
