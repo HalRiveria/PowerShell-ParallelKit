@@ -157,14 +157,8 @@ function Write-HarnessDump {
 # CI uploads this folder when the harness fails.
 $harnessDumpDir = if ($env:PK_HARNESS_DUMP_DIR) { $env:PK_HARNESS_DUMP_DIR } else { Join-Path $env:TEMP 'pk-harness-dumps' }
 
-# A hang in the harness's own process would only end at CI's time limit,
-# with nothing to show for it: the cases in AH have a time limit and a dump
-# of their own, the rest doesn't. With PK_HARNESS_WATCHDOG_MINUTES set (CI
-# sets it), a watchdog process waits on this one, and when no assertion has
-# come for that long it dumps it into the dump folder, lists the programs it
-# had running, and kills it and its tree by PID. The longest gap between
-# assertions on CI is about 20 s. The watchdog shares this console, so what
-# it says is in the log.
+# With PK_HARNESS_WATCHDOG_MINUTES set (CI: 2), a watchdog dumps, lists and kills
+# this process when no assertion comes for that long (CI's longest gap is ~20 s).
 $script:beatPath = $null
 $watchdogMinutes = 0.0
 if ($env:PK_HARNESS_WATCHDOG_MINUTES) {
@@ -1122,10 +1116,8 @@ $d = Invoke-PkProcessDispatch -MaxConcurrent 1 -MaxQueueAhead 1 -AbortTimeoutSec
     -JobBuilder { param($g) if ($late.Aborting) { $late.LateBuilds++ }; return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }.GetNewClosure() `
     -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job; if (-not $late.Aborting) { $late.Aborting = $true; Request-PkAbort } }.GetNewClosure()
 Test-Assert ($d.Aborted -and $late.Groups -eq 1 -and $late.LateBuilds -eq 0) ("dispatch: a -JobFinalize that requests an abort gets no more groups from -GroupProvider (asked for " + $late.Groups + " group(s), " + $late.LateBuilds + " built after the abort)")
-# The same for an abort from the callbacks that run while groups are fetched,
-# with room to queue 3 groups ahead: -GroupProvider isn't asked again, and no
-# group asked for after the abort is built. -GroupCompleteCallback and
-# -GroupReleaseCheck run there for groups with no jobs.
+# The same for an abort from a callback while groups are fetched (3 ahead): no
+# more asks, no builds after it. The last two run for groups with no jobs.
 foreach ($fetchCase in 'GroupProvider', 'JobBuilder', 'GroupCompleteCallback', 'GroupReleaseCheck') {
     Reset-Harness
     $fetch = @{ Asked = 0; AbortedAt = -1; AskedAfter = 0; LateBuilds = 0; Case = $fetchCase }
@@ -5043,10 +5035,8 @@ do {
 foreach ($l in $dxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
 Test-Assert ($dx.JobStarterFailedCount -eq 1 -and $dxLeft.Count -eq 0) ("dispatch: a -JobStarter that throws after its program exited still has what the program started ended (" + $dxLeft.Count + " left running, " + $dx.JobStarterFailedCount + " start failure(s))")
 
-# When that can't be done, the start's failure says so, rather than that the
-# program was stopped: Windows won't end the program's tree job
-# (TestFailTerminate), or it has none (TestNoTreeJob). The tagged ping is
-# left running then, and killed here by its tag.
+# When that can't be done (TestFailTerminate, TestNoTreeJob), the failure says
+# so; the tagged ping is left running, and killed here by its tag.
 function Get-HarnessRollbackLeft([int]$Tag) {
     # The tagged pings still running after a moment.
     Start-Sleep -Milliseconds 1000
@@ -5449,9 +5439,8 @@ $bcJob = [hashtable]::new(); $bcJob['name'] = 'a'
 $bcOut = $null; $bcError = $null
 try { $bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(,$bcJob) -WorkerScript { param([Parameter(Mandatory)][string]$Name) $Name } } catch { $bcError = [string]$_ }
 Test-Assert ($null -eq $bcError -and $null -ne $bcOut -and $bcOut.Errors.Count -eq 0) ("a mandatory parameter supplied in another case, in a case-sensitive hashtable, isn't counted as missing (" + $bcError + ")")
-# A case-sensitive job's own 'canceltoken' is its CancelToken, as binding
-# would have it: the kit doesn't put its own in its place. The caller's token
-# here is cancelled, so the worker can tell which one it got.
+# A case-sensitive job's 'canceltoken' is its CancelToken; the caller's here is
+# canceled, so the worker can tell which one it got.
 $bcMine = [System.Threading.CancellationTokenSource]::new(); $bcMine.Cancel()
 $bcTokenWorker = { param($Id, $CancelToken) $CancelToken.IsCancellationRequested }
 $bcJob = [hashtable]::new(); $bcJob['canceltoken'] = $bcMine.Token; $bcJob['Id'] = 1
@@ -6266,10 +6255,8 @@ try {
         Test-Assert ($bjOk -and $bjLeft.Count -eq 0 -and $bjTreeWarn.Count -eq 0) ($bjCase.Name + " with -KillTreeOnExit kills the program and doesn't warn about its tree (as expected: " + $bjOk + ", pings left " + $bjLeft.Count + ", " + $bjTreeWarn.Count + " warning(s): " + (@($bjTreeWarn | ForEach-Object { $_.Message }) -join ' | ') + ")")
     }
 
-    # A kill whose tree job Windows won't end (TestFailTerminate) falls back to
-    # taskkill /T, which misses a child whose parent has exited: that's warned
-    # about, once. The program runs on; a child of it starts the tagged ping
-    # through a .cmd and exits at once. Without the refusal, nothing is left.
+    # A kill whose tree job Windows won't end (TestFailTerminate) misses a child
+# whose parent exited, and warns once; otherwise nothing is left.
     $bjOrphanCmd = Join-Path $env:TEMP ('pk-harness-bj-' + $PID + '.cmd')
     [System.IO.File]::WriteAllText($bjOrphanCmd, "@start `"`" /b ping -n 30 -w 4330 127.0.0.1 >nul`r`n")
     $bjOrphan = '/d /c start "" /b cmd /d /c "' + $bjOrphanCmd + '" & ping -n 30 127.0.0.1 >nul'

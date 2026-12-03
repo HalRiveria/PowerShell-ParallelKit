@@ -13,10 +13,8 @@ permissions:
 # Ctrl+C/window-close checks must run here: a skip counts as a failure.
 env:
   PK_HARNESS_NO_SKIP: '1'
-  # A harness with no new assertion for this many minutes is dumped and
-  # killed by its own watchdog (the longest quiet stretch is about 20 s), so
-  # a hang fails its step with a dump to upload, instead of running into the
-  # job's time limit with nothing.
+  # A run with no new assertion for this long is dumped and killed by its own
+  # watchdog, so a hang fails its step with a dump to upload.
   PK_HARNESS_WATCHDOG_MINUTES: '2'
 
 jobs:
@@ -48,12 +46,9 @@ jobs:
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ParallelKit.Harness.ps1 -AsModule -Section MODULE
           exit $LASTEXITCODE
 
-      # A section AH case that ran past its time limit leaves a full dump of
-      # its process there, for a debugger, and so does the harness itself
-      # when its watchdog finds it hung. Nothing is uploaded if none did.
-      # Cancelled too: a job that runs into its time limit is cancelled, not
-      # failed. The same in harness-pwsh below and both jobs of module.yml. The
-      # folder is set per step because a job's env can't use the runner context.
+      # Dumps of an AH case or the harness that hung, if any; also on a canceled
+      # job (a timed-out one). The same in harness-pwsh and module.yml's jobs;
+      # the folder is set per step, as a job's env can't use the runner context.
       - name: Upload the dumps of cases that hung
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
