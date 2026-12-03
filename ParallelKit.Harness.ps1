@@ -3149,6 +3149,23 @@ if ($compiled) {
     $nlBatch = (Invoke-PkProcessBatch -MaxConcurrent 1 -Commands @(@{ FilePath = $fwdBat; Arguments = @(("b" + "`r" + "c")) })).Results[0]
     Test-Assert ($nlError -like '*element 2*line break*' -and [string]$nlBatch.StartError -like '*line break*') ("a line break in a list element for a .cmd is refused with a clear error (" + $nlError + ")")
     Test-Assert ((Get-BatchArgvText @(("b" + "`n" + "c"))) -eq ("[b" + "`n" + "c]")) "and still reaches an ordinary program"
+
+    # A NUL would end the command line there and drop the rest, later
+    # arguments included, for any program: refused before starting, in a list
+    # or a string, on each way in.
+    $nul = [string][char]0
+    $nulList = ''
+    try { $null = Invoke-PkProcessWithTimeout -FilePath $argvExe -Arguments @('a', ('before' + $nul + 'after'), 'next') -TimeoutMs 10000 } catch { $nulList = [string]$_ }
+    $nulString = ''
+    try { $null = Invoke-PkProcessWithTimeout -FilePath $argvExe -Arguments ('before' + $nul + 'after next') -TimeoutMs 10000 } catch { $nulString = [string]$_ }
+    $nulBatch = (Invoke-PkProcessBatch -MaxConcurrent 1 -Commands @(@{ FilePath = $argvExe; Arguments = @(('before' + $nul + 'after'), 'next') }, @{ FilePath = $argvExe; Arguments = ('before' + $nul + 'after') })).Results
+    $nulStart = ''
+    try { $null = Start-PkProcess -FilePath $argvExe -Arguments ('x' + $nul) } catch { $nulStart = [string]$_ }
+    $nulJoin = ''
+    try { $null = ConvertTo-PkArgumentString @(('x' + $nul)) } catch { $nulJoin = [string]$_ }
+    Test-Assert ($nulList -like '*element 2*NUL*' -and $nulString -like '*NUL*' -and $nulStart -like '*NUL*') ("a NUL in an argument is refused before the program starts, in a list or a string (list: " + $nulList + "; string: " + $nulString + "; Start-PkProcess: " + $nulStart + ")")
+    Test-Assert ([string]$nulBatch[0].StartError -like '*NUL*' -and [string]$nulBatch[1].StartError -like '*NUL*') ("and is the command's StartError in a batch (" + $nulBatch[0].StartError + " | " + $nulBatch[1].StartError + ")")
+    Test-Assert ($nulJoin -like '*element 1*NUL*') ("and ConvertTo-PkArgumentString refuses it too (" + $nulJoin + ")")
     try { [System.IO.Directory]::Delete($injDir, $true) } catch { }  # temp folder only; best effort
 
     # A string is still exactly as written.

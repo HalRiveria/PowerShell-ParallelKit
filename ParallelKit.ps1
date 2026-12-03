@@ -1551,6 +1551,11 @@ function ConvertTo-PkArgumentStringCore {
         if ($ForBatchFile -and $arg.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
             throw ("Arguments element " + $position + " contains a line break, which can't be passed to cmd.exe or a .bat or .cmd program: cmd.exe would end the command line there and drop the rest. Pass it another way (a file, an environment variable).")
         }
+        # Windows reads a command line up to its first NUL, for any program.
+        # Start-PkProcessCore checks a string -Arguments the same way.
+        if ($arg.IndexOf([char]0) -ge 0) {
+            throw ("Arguments element " + $position + " contains a NUL character, which can't be passed on a command line: Windows would end the command line there and drop the rest, later arguments included. Pass it another way (a file, an environment variable).")
+        }
         # The C runtime only needs whitespace and quotes quoted. The rest are for
         # cmd.exe, which runs a .bat/.cmd: it acts on & | < > ^ ( ) outside
         # quotes and splits batch arguments at , ; Quoting them is harmless
@@ -1744,6 +1749,11 @@ function Start-PkProcessCore {
     )
     $encoding = Resolve-PkEncoding -Encoding $OutputEncoding
     $commandLine = Resolve-PkArgumentList -Arguments $Arguments -FilePath $FilePath
+    # A list with a NUL is refused element by element in
+    # ConvertTo-PkArgumentStringCore; this catches a string.
+    if ($commandLine.IndexOf([char]0) -ge 0) {
+        throw "Arguments contains a NUL character, which can't be passed on a command line: Windows would end the command line there and drop the rest. Pass it another way (a file, an environment variable)."
+    }
     # For a caller who never ran Initialize-ParallelKit. No-ops once done;
     # a failure warns once, as Initialize-ParallelKit would.
     if (-not [PkChildProcessJob]::IsInitialized) { $null = Initialize-PkChildProcessJob -Once }
