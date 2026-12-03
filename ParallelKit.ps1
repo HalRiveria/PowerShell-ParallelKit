@@ -2144,7 +2144,7 @@ function Stop-PkTimedOutJob {
     $stopped = Stop-PkProgramTree -Process $proc
     if ($stopped -eq 'Killed') {
         $Job['TimedOut'] = $true
-    } elseif ($stopped -eq 'NotKilled') {
+    } elseif ($stopped -eq 'NotKilled' -or $stopped -eq 'Unknown') {
         Write-PkMessage ("ProcessDispatch: a job passed its time limit, but its program (process " + $proc.Id + ") couldn't be stopped. It holds its slot until it exits.") -Level Warn
     }
 }
@@ -2160,11 +2160,18 @@ function Stop-PkProgramTree {
     # taskkill /T. One that has exited can only be reached through its tree
     # job, since taskkill /T finds children through their parent. Returns
     # Killed (it was running, and this call ended it), NotKilled (it's still
-    # running), Exited (it had exited), or, with -Leftovers, NoTree or Refused
+    # running), Unknown (its state can't be read: never started, or
+    # disposed), Exited (it had exited), or, with -Leftovers, NoTree or Refused
     # when what it started may still be running: it had exited and has no
     # tree job, or Windows wouldn't end its tree job. Otherwise -Leftovers
     # has ended what it started too.
     param([Parameter(Mandatory)][System.Diagnostics.Process]$Process, [switch]$Leftovers)
+    # A Process never started, or disposed, reads $null here (no throw): it
+    # can't be read or killed by its handle. Its tree job still works.
+    if ($null -eq $Process.HasExited) {
+        if ($Leftovers -and [PkChildProcessJob]::KillTree($Process)) { return 'Exited' }
+        return 'Unknown'
+    }
     $killed = $false
     if ($Process.HasExited -eq $false) {
         $killed = Stop-PkProcessTree -Process $Process
@@ -2205,6 +2212,7 @@ function Stop-PkFailedStartTree {
     if ($null -ne $id) { $name = 'Its program (process ' + $id + ')' }
     switch ($stopped) {
         'NotKilled' { return ($name + " couldn't be stopped and is still running.") }
+        'Unknown'   { return ($name + "'s state couldn't be read (its Process object was disposed), so it and what it started may still be running.") }
         'Refused'   { return ($name + " has ended, but Windows wouldn't end its own Job Object, so what it started may still be running. That ends when PowerShell does.") }
         'NoTree'    { return ($name + " had ended, and it has no Job Object of its own, so what it started may still be running.") }
     }
