@@ -1940,6 +1940,8 @@ function Start-PkProcessCore {
         if ($treeNote) { $failure = "Start-PkProcess: could not start '" + $FilePath + "': its output couldn't be read (" + $reason + "). " + $treeNote }
         throw [System.Management.Automation.RuntimeException]::new($failure, $_.Exception)
     }
+    # The dispatcher's default starter and the batch's starter copy these four
+    # keys onto their job: a new key goes in all three.
     return @{
         Proc       = $proc
         StdoutTask = $stdoutTask
@@ -2362,8 +2364,9 @@ function Complete-PkProcess {
     param(
         [Parameter(Mandatory, Position = 0)]
         [hashtable]$Job,
-        # Invoke-PkProcessDispatch's and Invoke-PkProcessBatch's -StreamTimeoutMs
-        # default to the same 15000: keep the three in step.
+        # Invoke-PkProcessWithTimeout's, Invoke-PkProcessDispatch's and
+        # Invoke-PkProcessBatch's -StreamTimeoutMs default to the same 15000:
+        # keep the four in step.
         [int]$StreamTimeoutMs = 15000,
         [switch]$Dispose
     )
@@ -2484,6 +2487,9 @@ function Invoke-PkProcessWithTimeout {
         [string]$FilePath,
         $Arguments = "",
         [int]$TimeoutMs = 60000,
+        # Complete-PkProcess's, Invoke-PkProcessDispatch's and
+        # Invoke-PkProcessBatch's -StreamTimeoutMs default to the same 15000:
+        # keep the four in step.
         [int]$StreamTimeoutMs = 15000,
         [string]$WorkingDirectory = "",
         $OutputEncoding = $null,
@@ -2654,8 +2660,9 @@ function Invoke-PkProcessDispatch {
         [int]$MaxQueueAhead = 3,
         [scriptblock]$GroupReleaseCheck = $null,
         [double]$TimeoutSeconds = 0,
-        # Complete-PkProcess's and Invoke-PkProcessBatch's -StreamTimeoutMs
-        # default to the same 15000: keep the three in step.
+        # Complete-PkProcess's, Invoke-PkProcessWithTimeout's and
+        # Invoke-PkProcessBatch's -StreamTimeoutMs default to the same 15000:
+        # keep the four in step.
         [int]$StreamTimeoutMs = 15000,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin,
@@ -2717,8 +2724,8 @@ function Invoke-PkProcessDispatch {
         $pkJobStarter = {
             param($pkJob)
             $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobOutputLimit -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
-            # Start-PkProcessCore's four keys (it builds them in two places); the
-            # batch's starter copies them too: a new key goes in all four.
+            # Start-PkProcessCore's four keys; the batch's starter copies them
+            # too: a new key goes in all three.
             $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
             $pkJob['Stopwatch'] = $pkStarted.Stopwatch
             return $pkJob
@@ -3428,8 +3435,9 @@ function Invoke-PkProcessBatch {
         [int]$AbortTimeoutSeconds = 60,
         [double]$TimeoutSeconds = 0,
         $OutputEncoding = $null,
-        # Complete-PkProcess's and Invoke-PkProcessDispatch's -StreamTimeoutMs
-        # default to the same 15000: keep the three in step.
+        # Complete-PkProcess's, Invoke-PkProcessWithTimeout's and
+        # Invoke-PkProcessDispatch's -StreamTimeoutMs default to the same
+        # 15000: keep the four in step.
         [int]$StreamTimeoutMs = 15000,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin,
@@ -3542,8 +3550,8 @@ function Invoke-PkProcessBatch {
             & $pkReportStartFailure $pkJob['Command'] $_
             throw
         }
-        # Start-PkProcessCore's four keys (it builds them in two places); the
-        # dispatcher's default starter copies them too: a new key goes in all four.
+        # Start-PkProcessCore's four keys; the dispatcher's default starter
+        # copies them too: a new key goes in all three.
         $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
         $pkJob['Stopwatch'] = $pkStarted.Stopwatch
         return $pkJob
@@ -3853,7 +3861,7 @@ function Invoke-PkRunspaceBatch {
     if ($null -ne $JobParams -and $null -ne $NextJobProvider) {
         throw "Invoke-PkRunspaceBatch: supply only one of -JobParams or -NextJobProvider, not both."
     }
-    if ($MaxConcurrent -lt 1) { throw "Invoke-PkRunspaceBatch: -MaxConcurrent must be at least 1." }
+    if ($MaxConcurrent -lt 1) { throw ("Invoke-PkRunspaceBatch: -MaxConcurrent must be at least 1 (got " + $MaxConcurrent + ").") }
     if ($AbortTimeoutSeconds -lt 0) {
         throw ("Invoke-PkRunspaceBatch: -AbortTimeoutSeconds must be 0 or more (got " + $AbortTimeoutSeconds + "). It's how long an abort waits for running workers before force-stopping them; 0 doesn't wait.")
     }
