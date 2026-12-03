@@ -4990,6 +4990,19 @@ foreach ($rxCase in @(@{ Hook = 'TestFailTerminate'; Says = "*Windows wouldn't e
     foreach ($l in $rxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
     Test-Assert ($rxError -like '*could not start*' -and $rxError -like $rxCase.Says -and $rxError -notlike '*so it was stopped*' -and $rxLeft.Count -eq 1) ("a failed start whose leftovers can't be ended says so (" + $rxCase.Hook + ": " + $rxLeft.Count + " left running, error: " + $rxError + ")")
 }
+# The same with the program still running: taskkill /T kills it but misses a
+# child whose parent has exited (a .cmd that starts the ping and exits).
+$rsW++
+$rxCmd = Join-Path $env:TEMP ('pk-harness-aw-' + $PID + '.cmd')
+[System.IO.File]::WriteAllText($rxCmd, "@start `"`" /b ping -n 30 -w " + $rsW + " 127.0.0.1 >nul`r`n")
+$rxError = $null
+[PkChildProcessJob]::TestNoTreeJob = $true
+[PkStreamReadTask]::TestFailRunAfter = 1
+[PkStreamReadTask]::TestFailRunDelayMs = 3000
+try { $null = Start-PkProcess -FilePath $cmdExe -Arguments ('/d /c start "" /b cmd /d /c "' + $rxCmd + '" & ping -n 30 127.0.0.1 >nul') } catch { $rxError = [string]$_ } finally { [PkStreamReadTask]::TestFailRunAfter = -1; [PkStreamReadTask]::TestFailRunDelayMs = 0; [PkChildProcessJob]::TestNoTreeJob = $false; Remove-Item -LiteralPath $rxCmd -ErrorAction SilentlyContinue }
+$rxLeft = Get-HarnessRollbackLeft $rsW
+foreach ($l in $rxLeft) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+Test-Assert ($rxError -like '*could not start*' -and $rxError -like '*was stopped, but it has no Job Object of its own, so what it started may still be running*' -and $rxLeft.Count -eq 1) ("a failed start that kills a program with no tree job says what may still be running (" + $rxLeft.Count + " left running, error: " + $rxError + ")")
 Reset-Harness
 $rsW++
 $dxArgs = '/d /c start "" /b ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
@@ -6182,8 +6195,9 @@ try {
         Test-Assert ($bjOk -and $bjLeft.Count -eq 0 -and $bjTreeWarn.Count -eq 0) ($bjCase.Name + " with -KillTreeOnExit kills the program and doesn't warn about its tree (as expected: " + $bjOk + ", pings left " + $bjLeft.Count + ", " + $bjTreeWarn.Count + " warning(s): " + (@($bjTreeWarn | ForEach-Object { $_.Message }) -join ' | ') + ")")
     }
 
-    # A kill whose tree job Windows won't end (TestFailTerminate) misses a child
-# whose parent exited, and warns once; otherwise nothing is left.
+    # A kill whose tree job Windows won't end (TestFailTerminate), or of a
+    # program with none (TestNoTreeJob, TestRefuseTreeJob), misses a child whose
+    # parent exited, and warns once; otherwise nothing is left.
     $bjOrphanCmd = Join-Path $env:TEMP ('pk-harness-bj-' + $PID + '.cmd')
     [System.IO.File]::WriteAllText($bjOrphanCmd, "@start `"`" /b ping -n 30 -w 4330 127.0.0.1 >nul`r`n")
     $bjOrphan = '/d /c start "" /b cmd /d /c "' + $bjOrphanCmd + '" & ping -n 30 127.0.0.1 >nul'
@@ -6194,17 +6208,20 @@ try {
     )
     try {
         foreach ($bjCase in $bjOrphanCases) {
-            foreach ($bjRefuse in $false, $true) {
+            foreach ($bjHook in '', 'TestFailTerminate', 'TestNoTreeJob', 'TestRefuseTreeJob') {
                 Reset-Harness
                 [PkChildProcessJob]::TestResetJobWarnings()
-                [PkChildProcessJob]::TestFailTerminate = $bjRefuse
-                try { $null = & $bjCase.Run } finally { [PkChildProcessJob]::TestFailTerminate = $false; Reset-PkAbortState }
+                if ($bjHook) { [PkChildProcessJob]::$bjHook = $true }
+                try { $null = & $bjCase.Run } finally { [PkChildProcessJob]::TestFailTerminate = $false; [PkChildProcessJob]::TestNoTreeJob = $false; [PkChildProcessJob]::TestRefuseTreeJob = $false; Reset-PkAbortState }
                 Start-Sleep -Milliseconds 500
                 $bjLeft = @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w 4330 %'")
                 foreach ($p in $bjLeft) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
                 $bjWarn = @($script:messages | Where-Object { $_.Level -eq 'Warn' -and $_.Message -like "*Killing process * may have left what it started running*" })
-                if ($bjRefuse) {
+                if ($bjHook -eq 'TestFailTerminate') {
                     Test-Assert ($bjLeft.Count -eq 1 -and $bjWarn.Count -eq 1) ($bjCase.Name + " whose tree job Windows won't end says what may still be running, once (pings left " + $bjLeft.Count + ", " + $bjWarn.Count + " warning(s))")
+                } elseif ($bjHook) {
+                    $bjNoTree = @($bjWarn | Where-Object { $_.Message -like '*has no Job Object of its own*' })
+                    Test-Assert ($bjLeft.Count -eq 1 -and $bjWarn.Count -eq 1 -and $bjNoTree.Count -eq 1) ($bjCase.Name + " of a program with no tree job (" + $bjHook + ") says what may still be running, once (pings left " + $bjLeft.Count + ", " + $bjWarn.Count + " warning(s): " + (@($bjWarn | ForEach-Object { $_.Message }) -join ' | ') + ")")
                 } else {
                     Test-Assert ($bjLeft.Count -eq 0 -and $bjWarn.Count -eq 0) ($bjCase.Name + " ends a child whose parent has exited, through the tree job (pings left " + $bjLeft.Count + ", " + $bjWarn.Count + " warning(s))")
                 }
