@@ -191,6 +191,15 @@ function Invoke-LimitGroup {
 # The pings a test started, told apart by their -n count.
 function Get-LimitPing { param([int]$N) return @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -like ("*-n " + $N + " 127.0.0.1*") }) }
 function Get-LimitPingCount { param([int]$N) return @(Get-LimitPing $N).Count }
+# The pings left after a kill. Ending a Job Object returns before Windows has
+# torn its processes down, so a count taken at once can still see one: wait up
+# to 5 s for them to go.
+function Get-LimitPingLeft {
+    param([int]$N)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    do { $left = Get-LimitPingCount $N; if ($left -eq 0) { break }; Start-Sleep -Milliseconds 100 } while ($sw.Elapsed.TotalSeconds -lt 5)
+    return $left
+}
 function Stop-StrayPings {
     param([int]$N)
     Get-LimitPing $N | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -3412,7 +3421,7 @@ try {
         -JobStarter { param($job) $s = Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments']; $job['Proc'] = $s.Proc; throw "starter failed after starting" } `
         -JobFinalize { param($job, $q) $null = Complete-PkProcess -Job $job }
 } catch { Write-Host "  throwing-starter run threw: $_" }
-$stopLeft = Get-LimitPingCount 48
+$stopLeft = Get-LimitPingLeft 48
 Stop-StrayPings 48
 Test-Assert ($null -ne $stopResult -and $stopResult.JobStarterFailedCount -eq 1 -and $stopLeft -eq 0 -and $stopBudget.CurrentCount -eq 2) ("a starter that throws after starting its program doesn't leave it running (" + $stopLeft + " left, " + $stopBudget.CurrentCount + " of 2 slots free)")
 
@@ -3441,7 +3450,7 @@ try {
         }.GetNewClosure() `
         -JobFinalize { param($job, $q) $null = Complete-PkProcess -Job $job; if ($job['Name'] -eq 'b') { throw "finalize failed" } }
 } catch { $stopProblem = [string]$_ }
-$stopLeft = Get-LimitPingCount 47
+$stopLeft = Get-LimitPingLeft 47
 Stop-StrayPings 47
 Test-Assert ($stopProblem -like '*finalize failed*' -and $stopLeft -eq 0) ("an error after a job was finalized in the same pass still kills the running ones (" + $stopLeft + " left, problem: " + $stopProblem + ")")
 
@@ -3467,7 +3476,7 @@ try {
         }.GetNewClosure() `
         -JobFinalize { param($job, $q) $null = Complete-PkProcess -Job $job -Dispose; throw "finalize failed after dispose" }
 } catch { $dispProblem = [string]$_ }
-$dispLeft = Get-LimitPingCount 51
+$dispLeft = Get-LimitPingLeft 51
 Stop-StrayPings 51
 Test-Assert ($dispProblem -like '*finalize failed after dispose*' -and $dispLeft -eq 0) ("a -JobFinalize that disposes its process and throws still has the running jobs killed (" + $dispLeft + " of 3 left, problem: " + $dispProblem + ")")
 
@@ -3482,10 +3491,7 @@ while ((Get-LimitPingCount 53) -lt 1 -and $dispWait.Elapsed.TotalSeconds -lt 5) 
 $dispThrew = $null
 $dispKilled = $false
 try { $dispKilled = Stop-PkProcessTree -Process @($dispGone.Proc, $dispLive.Proc) } catch { $dispThrew = [string]$_ }
-# Ending a Job Object returns before Windows has torn its processes down:
-# give the ping a moment to go.
-$dispWait = [System.Diagnostics.Stopwatch]::StartNew()
-do { $dispLeft = Get-LimitPingCount 53; if ($dispLeft -eq 0) { break }; Start-Sleep -Milliseconds 100 } while ($dispWait.Elapsed.TotalSeconds -lt 5)
+$dispLeft = Get-LimitPingLeft 53
 Stop-StrayPings 53
 Test-Assert ($null -eq $dispThrew -and $dispKilled -and $dispLeft -eq 0 -and $dispLive.Proc.HasExited) ("Stop-PkProcessTree kills a live tree listed beside a disposed process (" + $dispLeft + " left, returned " + $dispKilled + ", threw: " + $dispThrew + ")")
 try { if (-not $dispLive.Proc.HasExited) { $dispLive.Proc.Kill() } } catch { }  # cleanup after a failure; already-exited is fine
@@ -3513,7 +3519,7 @@ try {
         -JobFinalize { param($job, $q) $null = Complete-PkProcess -Job $job; throw "finalize failed" } `
         -JobAbortCleanup { param($job) $fcCleaned.Add($job['Name']) }.GetNewClosure()
 } catch { $fcProblem = [string]$_ }
-$fcLeft = Get-LimitPingCount 55
+$fcLeft = Get-LimitPingLeft 55
 Stop-StrayPings 55
 Test-Assert ($fcProblem -like '*finalize failed*' -and ($fcCleaned -join ',') -eq 'run' -and $fcLeft -eq 0 -and $fcBudget.CurrentCount -eq 2) ("a -JobFinalize that throws gets no -JobAbortCleanup for its finished job, only for the killed one (cleaned: " + ($fcCleaned -join ',') + ", " + $fcLeft + " left, " + $fcBudget.CurrentCount + " of 2 slots free)")
 
@@ -3789,7 +3795,7 @@ $kwLabeled = 'unset'
 :kwOuter foreach ($kwI in 1..1) {
     $kwLabeled = Invoke-PkProcessBatch -MaxConcurrent 2 -Commands @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }, @{ FilePath = $pingExe; Arguments = '-n 35 127.0.0.1' }) -OnComplete { param($c, $r) break kwOuter }
 }
-$kwLeft = Get-LimitPingCount 35
+$kwLeft = Get-LimitPingLeft 35
 Stop-StrayPings 35
 Test-Assert ($kwLabeled -eq 'unset' -and $kwLeft -eq 0) ("a labeled break out of a callback leaves the call and kills its programs (" + $kwLeft + " left)")
 Reset-Harness
