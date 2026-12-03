@@ -1,11 +1,7 @@
 name: Module
 
-# Tests the kit built as a PowerShell module, and packs it for the PowerShell
-# Gallery. Nothing is published: the package is kept with the run. Before a
-# release (a version's branch is release/X.Y or version/X.Y) it runs the whole
-# harness on the module. On a published release, by hand, and on a pull request
-# that changes the build, it runs the sections where loading can matter. Not a
-# required check.
+# Tests the kit as a module and packs it for the Gallery (kept with the run,
+# not published): the whole harness before a release, the MODULE sections else.
 on:
   push:
     branches: ['release/**', 'version/**']

@@ -19,10 +19,9 @@ Set-StrictMode -Version Latest
 # The thread pool's minimum before the kit loads: the kit leaves it alone.
 $poolMinBefore = 0; $poolIoBefore = 0
 [System.Threading.ThreadPool]::GetMinThreads([ref]$poolMinBefore, [ref]$poolIoBefore)
-# What to load, here and in the child scripts, which dot-source $kitPath: the
-# .ps1, or a one-line script that imports the module made from it. $kitSource is
-# the file whose code runs, for the checks that read it; $kitPs1 is always the
-# .ps1, for the checks on that file itself.
+# What to load, here and in the child scripts: the .ps1, or a one-line script
+# importing the module made from it. $kitSource is the code that runs; $kitPs1
+# is always the .ps1.
 $kitPs1 = Join-Path $PSScriptRoot "ParallelKit.ps1"
 $kitPath = $kitPs1
 $kitSource = $kitPs1
@@ -46,10 +45,8 @@ if ($AsModule) {
     $kitPath = Join-Path $moduleDir 'load.ps1'
     # This version: another may be installed.
     [System.IO.File]::WriteAllText($kitPath, 'Import-Module ParallelKit -RequiredVersion ' + $moduleVersion + "`r`n")
-    # Put back at the end, for a run in a window that stays open. Not with a
-    # module analysis cache of its own: an empty one has every child process
-    # analyze every module installed, which took GitHub's 5.1 runner most of a
-    # minute each.
+    # Put back at the end. No module analysis cache of its own: an empty one
+    # makes every child process analyze every installed module.
     $savedModulePath = $env:PSModulePath
     $env:PSModulePath = (Join-Path $moduleDir 'mods') + ';' + $savedModulePath
 }
@@ -1278,12 +1275,10 @@ $probeThreads = -1; $probeWas = -2
 if ($probe.Stdout -match 'threads=(\d+) was=(\d+)') { $probeThreads = [int]$Matches[1]; $probeWas = [int]$Matches[2] }
 Test-Assert ($probeThreads -eq $probeWas) ("and leaves the thread pool's minimum alone (" + $probeThreads + ", was " + $probeWas + ")")
 
-# A script run the way a prompt runs it (& script, or .\script.ps1) holds
-# the kit's functions in its own scope, where a .GetNewClosure() block can't
-# see them. Dot-sourced or imported here, the kit's public functions are
-# global, so a caller's closure that calls one works; the batch's own closures
-# don't rely on that (section Z).
-# Needs a fresh process, started with -Command rather than -File.
+# A script run from a prompt keeps the kit's functions in its own scope, out of
+# a .GetNewClosure() block's sight. Dot-sourced or imported here, the public
+# ones are global, so a caller's closure can call one. Needs a fresh process,
+# started with -Command.
 $promptScript = Join-Path $env:TEMP ("pk-prompt-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($promptScript, @"
 . '$kitPath'
@@ -1569,15 +1564,10 @@ $d = Invoke-PkProcessDispatch -MaxConcurrent 1 `
     }.GetNewClosure()
 Test-Assert ($watches.Count -eq 2 -and $null -ne $watches[1] -and -not [object]::ReferenceEquals($watches[0], $watches[1])) "a job that goes around again gets a fresh stopwatch"
 
-# A large batch isn't slowed by per-job queue walks. No processes: the
-# starter/poll are stubs, so this times the dispatcher's own bookkeeping.
-# Measured as a ratio, 20,000 jobs against 5,000 in the same run, so a slow
-# runner doesn't fail it: linear bookkeeping takes about 4 times as long. A
-# PowerShell-level walk of the queue per job made it 9 (7.7 s for 20,000
-# jobs on 5.1, inside the old 15 s limit). The quicker of two 5,000-job
-# runs, so a slow spell there can't hide a walk. A ceiling of 45 s (about
-# 3 times CI's slowest 5.1 runner) still catches a gross slowdown per job,
-# which the ratio can't see.
+# A large batch isn't slowed by per-job queue walks: stub starter and poll, so
+# this times the dispatcher's bookkeeping. 20,000 jobs against 5,000 in the same
+# run should take about 4 times as long; a per-job walk makes it about 9. A 45 s
+# ceiling still catches a gross per-job slowdown.
 Reset-Harness
 function Measure-HarnessBookkeeping {
     param([int]$Count)
@@ -1710,7 +1700,7 @@ $threw = $false
 try { $null = Invoke-PkProcessWithTimeout -FilePath $pingExe -Arguments '-n 3 127.0.0.1' } catch { $threw = ($_.ToString() -like '*being aborted*') }
 Test-Assert $threw "while an abort is in force, the helper stops a program by default"
 $cleanup = $null
-try { $cleanup = Invoke-PkProcessWithTimeout -FilePath $pingExe -Arguments '-n 3 127.0.0.1' -IgnoreAbort } catch { }
+try { $cleanup = Invoke-PkProcessWithTimeout -FilePath $pingExe -Arguments '-n 3 127.0.0.1' -IgnoreAbort } catch { }   # checked below: no result fails the assertion
 Test-Assert ($null -ne $cleanup -and $cleanup.ExitCode -eq 0) "-IgnoreAbort lets a cleanup program run to the end during an abort"
 
 # A program quick enough to finish before the abort is looked at mustn't run:
@@ -1721,7 +1711,7 @@ $quickError = $null
 try { $null = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments ('/c echo ran> "' + $quickDir + '\abort.txt"') } catch { $quickError = [string]$_ }
 Test-Assert ($quickError -like "*wasn't started because the run is being aborted*" -and -not (Test-Path -LiteralPath ($quickDir + '\abort.txt'))) ("during an abort, a quick program isn't started (" + $quickError + ")")
 $quick = $null
-try { $quick = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments ('/c echo ran> "' + $quickDir + '\ignore.txt"') -IgnoreAbort } catch { }
+try { $quick = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments ('/c echo ran> "' + $quickDir + '\ignore.txt"') -IgnoreAbort } catch { }   # checked below: no result fails the assertion
 Test-Assert ($null -ne $quick -and (Test-Path -LiteralPath ($quickDir + '\ignore.txt'))) "-IgnoreAbort still runs it"
 Reset-Harness
 # The same in a worker, when its run is canceled rather than aborted.
@@ -1844,10 +1834,9 @@ $null = Wait-PkProcess -Process $j.Proc -TimeoutMs 5000
 Test-Assert (-not (Stop-PkProcessTree -Process $j.Proc)) "Stop-PkProcessTree reports `$false for a program that already exited"
 $j.Proc.Dispose()
 
-# Every other place the kit kills a program kills its children too: a
-# Invoke-PkProcessWithTimeout overrun, and the dispatcher's force-stop
-# after an abort. Each test's ping has its own count, so a surviving one
-# can be found by its command line.
+# Every other kill takes the children too: an Invoke-PkProcessWithTimeout
+# overrun and an abort's force-stop. Each ping has its own count, to find a
+# survivor by its command line.
 function Get-HarnessPingCount([int]$Count) {
     return @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -like ("*-n " + $Count + " 127.0.0.1*") }).Count
 }
@@ -1878,10 +1867,9 @@ $killedPair = $false
 if ($null -ne $childProc) { $killedPair = Stop-PkProcessTree -Process @($parentJob.Proc, $childProc) }
 Test-Assert ($null -ne $childProc -and $killedPair -and $parentJob.Proc.HasExited -and $childProc.HasExited) ("Stop-PkProcessTree kills a parent and its child passed together, and says so (found child: " + ($null -ne $childProc) + ", returned: " + $killedPair + ")")
 $parentJob.Proc.Dispose(); if ($null -ne $childProc) { $childProc.Dispose() }
-# A large kill: taskkill prints a line per process it kills (three per
-# `cmd /c ping` tree). Left unread, that fills its output pipe and taskkill
-# blocks until the 10 s wait gives up, leaving most children running.
-# Started without tree jobs, so the kill goes to taskkill.
+# A large kill through taskkill (no tree jobs): it prints a line per process,
+# and an unread pipe would block it until its 10 s wait gives up, leaving
+# children running.
 [PkChildProcessJob]::TestNoTreeJob = $true
 try { $many = @(1..40 | ForEach-Object { Start-PkProcess -FilePath $cmdExe -Arguments (& $nestedPing 49) }) } finally { [PkChildProcessJob]::TestNoTreeJob = $false }
 $waitMany = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1900,10 +1888,8 @@ $threw = $false
 try { $null = Invoke-PkProcessBatch -Commands @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) -TimeoutSeconds -1 } catch { $threw = ($_.ToString() -like '*-TimeoutSeconds*') }
 Test-Assert $threw "a negative -TimeoutSeconds is refused"
 
-# An aborted group still gets -GroupCompleteCallback (the README warns about
-# this - a caller zipping a folder there must check for the abort first).
-# The abort comes once the group is built: one already in force means no
-# group is asked for at all.
+# An aborted group still gets -GroupCompleteCallback, as the README warns; an
+# abort already in force means no group is asked for at all.
 Reset-Harness
 $called = @{ Count = 0; SawAbort = $false }
 $feed = @{ Given = $false }
@@ -2023,15 +2009,10 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'V' "real console events (Ctrl+C, Ctrl+Break, window close)") {
-# Everything above fakes the abort flags. Here Windows itself calls the kit's
-# handler. Each scenario runs a child PowerShell in a console of its own (a
-# hidden window), and the events go to that console only: Ctrl+C/Ctrl+Break
-# from a helper process that attaches to it, a close as WM_CLOSE to its
-# window. Nothing is ever sent to the console this harness runs in.
-#
-# The child also registers a probe handler after the kit's, so Windows calls
-# it first. If the probe never saw the first event, Windows didn't deliver
-# it, and the scenario is skipped rather than blamed on the kit.
+# Real console events, through the kit's handler: each scenario runs a child
+# PowerShell in a hidden console of its own, and the events go to that console
+# only. A probe handler registered after the kit's runs first; if it never saw
+# the event, Windows didn't deliver it, and the scenario is skipped.
 
 if (-not ([System.Management.Automation.PSTypeName]'PkHarnessWin').Type) {
     Add-Type -TypeDefinition @'
@@ -2069,7 +2050,7 @@ public static class PkHarnessProbe {
     public static bool Register(string path) { _path = path; _h = new HandlerRoutine(H); return SetConsoleCtrlHandler(_h, true); }
     private static bool H(uint t) {
         // A lost line only makes the harness skip; a throw here would end the process.
-        try { File.AppendAllText(_path, DateTime.UtcNow.Ticks.ToString() + " event " + t + "\r\n"); } catch { }
+        try { File.AppendAllText(_path, DateTime.UtcNow.Ticks.ToString() + " event " + t + "\r\n"); } catch { }   // a line the log can't take is only a missing trace
         return false;
     }
 }
@@ -2158,12 +2139,9 @@ function Get-HarnessLogTicks {
 
 $hostExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 # Events: C = Ctrl+C, B = Ctrl+Break, X = window close. At = seconds after the
-# child logs "ready" (or "idle" when there's no run), or 'idle' = just after
-# the run has returned. An event after a Ctrl+C/Ctrl+Break also waits until
-# that helper has reported back and 1.5s more (past the kit's 1s debounce):
-# a helper still attached when the next event lands can be killed by it, and
-# on a slow machine the helper itself can take seconds to start.
-# WaitFor = what ends the scenario.
+# child logs ready (or idle), or 'idle'. An event after C or B waits for that
+# helper to report back and 1.5 s more, past the 1 s debounce. WaitFor ends the
+# scenario.
 $scenarios = @(
     @{ Name = 'ctrlc';       Mode = 'run';   Timeout = 3;  Events = @(@{ Kind = 'C'; At = 1.5 }, @{ Kind = 'C'; At = 'idle' }); WaitFor = 'exit' }
     @{ Name = 'break';       Mode = 'run';   Timeout = 3;  Events = @(@{ Kind = 'B'; At = 1.5 });                              WaitFor = 'idle' }
@@ -2462,11 +2440,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'Y' "output that's been dropped is freed during the run") {
-# 30 programs printing ~150 KB each. A caller who drops each output once it's
-# handled shouldn't have the kit keep it alive until the run ends. Weak
-# references show what a full GC can free while the last job is finishing.
-# A few of the most recent jobs can still be referenced from the dispatch
-# loop (5-7 at -MaxConcurrent 4, however long the run).
+# 30 programs printing ~150 KB each: output a caller drops must not stay alive
+# until the run ends. Weak references show what a full GC frees; the dispatch
+# loop can still hold the last few jobs.
 Reset-Harness
 $chatty = @(1..30 | ForEach-Object { @{ FilePath = $cmdExe; Arguments = ('/c for /l %i in (1,1,1500) do @echo ' + ('x' * 100)) } })
 $batchWeak = [System.Collections.Generic.List[System.WeakReference]]::new()
@@ -2538,9 +2514,8 @@ Remove-Variable -Name ScriptBlock
 Test-Assert ($fromRun -eq 'mine') ("Invoke-PkRun's block reads the caller's `$ScriptBlock, not Invoke-PkRun's parameter (" + $fromRun + ")")
 
 # -SharedFunctionNames and Test-PkWorkerSafety find the caller's functions
-# however the script was started. A script run from a prompt (& script)
-# keeps its functions in its own scope, not global, so this needs a fresh
-# process started with -Command.
+# however the script was started; a script run from a prompt keeps them in its
+# own scope, so this needs a fresh process.
 $lookupScript = Join-Path $env:TEMP ("pk-lookup-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($lookupScript, @"
 . '$kitPath'
@@ -2587,10 +2562,9 @@ $modOut = ([string]$modRun.Stdout + [string]$modRun.Stderr).Trim() -replace '\s+
 Test-Assert ($modOut -match 'module private=105') ("a module's private function can be shared with workers (" + $modOut + ")")
 Test-Assert ($modOut -match 'kit modules=1') "loading the kit a second time leaves one ParallelKit module, not two"
 
-# The batch's own callbacks are closures, which only see global functions. The
-# batch must not count on its public functions being global: here the kit is
-# loaded inside another module, for that module only. One command runs and one
-# can't start, so both of the kit's own closures that call a public function do.
+# The batch's closures only see global functions, so it can't count on its
+# public ones being global: here the kit is loaded inside another module, for
+# that module only.
 if ($AsModule) {
     $scopeText = "Import-Module '" + (Join-Path $moduleBuilt 'ParallelKit.psd1') + "'"
 } else {
@@ -3197,12 +3171,10 @@ if ($compiled) {
     }
     try { [System.IO.File]::Delete($batFile) } catch { }  # temp file only; best effort
 
-    # A quote in a list element for a .bat/.cmd: cmd.exe counts every quote,
-    # \" included, so with \" an element like a" & <command> & " runs that
-    # command; the kit writes "" instead. The batch file does nothing, so only
-    # cmd.exe's reading of the command line could create the marker. It's a
-    # bare name in the working folder, so a space in %TEMP% can't send it
-    # elsewhere and let the check pass anyway.
+    # A quote in a list element for a .bat/.cmd: with \" an element like a" &
+    # <command> & " would run that command, so the kit writes "". The batch file
+    # does nothing, so only cmd.exe's reading of the line could create the
+    # marker.
     $injDir = Join-Path $env:TEMP ("pk-inj-" + [guid]::NewGuid().ToString("N"))
     $null = New-Item -ItemType Directory -Path $injDir
     $injMarker = Join-Path $injDir 'pk-marker.txt'
@@ -3234,9 +3206,8 @@ if ($compiled) {
     $fwdExpected = (@($fwdArgs | ForEach-Object { '[' + $_ + ']' }) -join '')
     Test-Assert ($text -ceq $fwdExpected) ("a .cmd that passes %* on gets the list through exactly (" + $text + ")")
 
-    # cmd.exe itself given a list gets the same quoting: the program after /c
-    # still gets the list exactly (spaces, quotes, trailing backslashes), and
-    # no element can make cmd.exe run another command. Under any spelling of
+    # cmd.exe given a list gets the same quoting: the program after /c gets the
+    # list exactly, and no element runs another command, under any spelling of
     # cmd.exe's name.
     $text = $null
     try { $text = Get-ArgvText (Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments (@('/d', '/c', $argvExe) + $fwdArgs) -TimeoutMs 10000).Stdout } catch { $text = "threw: $_" }
@@ -3426,10 +3397,8 @@ Write-Host ""
 # ==============================================================================
 if (Test-HarnessSection 'AG' "a stopped run leaves no programs running") {
 
-# PowerShell stopping a script (Ctrl+C outside Invoke-PkRun, a third press
-# inside it, the runspace engine force-stopping a worker) skips catch blocks
-# and runs only finally blocks. Each run below is stopped while its programs
-# are running; each uses its own ping count so it can be told apart.
+# PowerShell stopping a script skips catch blocks and runs only finally ones.
+# Each run is stopped while its programs run, each with its own ping count.
 function Invoke-StoppedRun {
     # Runs $Script (given the kit's path, then $ArgumentList) in its own
     # [PowerShell], waits for $Expect pings of count $N, stops it, and
@@ -3646,19 +3615,14 @@ Write-Host ""
 # ==============================================================================
 if (Test-HarnessSection 'AH' "'continue' or 'break' in a callback stays in the callback") {
 
-# PowerShell sends continue/break to the nearest loop on the call stack, which
-# for a callback is one of the kit's own. Each case runs in a PowerShell
-# process of its own, so one that hangs fails after a time limit and names the
-# case, instead of hanging the suite: a [PowerShell] in this process couldn't
-# promise that, since its Stop() waits for the case and can block for good. In
-# each, KEYWORD becomes the keyword; the case sets $kwOk and $kwDetail. The kit
-# must finish the run correctly and warn once.
+# continue/break in a callback goes to the nearest loop on the stack: one of the
+# kit's. Each case runs in its own process, so one that hangs fails after a time
+# limit instead of hanging the suite. KEYWORD becomes the keyword; the case sets
+# $kwOk and $kwDetail.
 function Invoke-HarnessCaseProcess {
-    # Runs a program, for the cases a fresh PowerShell of the harness's own
-    # version, and waits up to $TimeoutMs. Not through the kit, which is what's
-    # under test. On a timeout it first records what the process was doing (its
-    # child processes, and a dump when $DumpPath is given), then kills it and
-    # its tree by PID.
+    # Runs a program (for the cases, a fresh PowerShell of this version), not
+    # through the kit, and waits up to $TimeoutMs. On a timeout it lists its
+    # children, dumps it if asked, then kills its tree by PID.
     param([string]$FilePath, [string]$Arguments, [int]$TimeoutMs, [string]$DumpPath = '')
     $psi = [System.Diagnostics.ProcessStartInfo]::new($FilePath, $Arguments)
     $psi.UseShellExecute = $false
@@ -3928,13 +3892,9 @@ Write-Host ""
 # ==============================================================================
 if (Test-HarnessSection 'AJ' "a tree kill counts a program it killed, even if taskkill reports failure") {
 
-# taskkill /T exits non-zero when any process in the tree couldn't be killed,
-# even though the program itself was. A child that refuses PROCESS_TERMINATE
-# (its DACL denies it) makes that happen every time. The Job Object still
-# ends it when this process exits, and it's a short ping anyway. An elevated
-# taskkill may ignore the DACL; then the child dies too, and the check below
-# still holds but doesn't exercise the failure path (the message says so).
-# The protecting is done by Protect-HarnessPingChild, at the top of the file.
+# taskkill /T exits non-zero if any process in the tree can't be killed: here a
+# child whose DACL denies PROCESS_TERMINATE (Protect-HarnessPingChild). An
+# elevated taskkill may kill it anyway; the message says so.
 
 Reset-Harness
 # Without a tree job, so the kill goes to taskkill. Section BF has the same
@@ -4025,11 +3985,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AL' "a job is marked done before its shared slot is released") {
-# Released first, a stop landing before the mark has the teardown release the
-# slot again, leaving a shared budget one above its limit. The window is one
-# statement wide, too narrow to hit from a test, so this reads the dispatcher's
-# code: the statement right before each `if ($pkIsSharedBudget) { ...Release() }`
-# marks the job done (SlotReleased set, or $pkStarting cleared on a failed start).
+# A stop between releasing a slot and marking the job done would release it
+# twice. Too narrow to hit, so this reads the code: right before each
+# shared-budget Release(), the job is marked done.
 $slotCoreAst = & (Get-Module ParallelKit) { (Get-Command Invoke-PkProcessDispatchCore).ScriptBlock.Ast }
 $slotReleases = @($slotCoreAst.FindAll({ param($a) $a -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $a.Member.Extent.Text -eq 'Release' -and $a.Expression.Extent.Text -eq '$pkMaxConcurrent' }, $true))
 $slotMarkedFirst = 0
@@ -4049,12 +4007,10 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AM' "a program is in the Job Object from its first instruction") {
-# Start-PkProcess has Windows create the program inside the kit's Job Object,
-# so a child it starts at once (cmd /c tool.exe) is in the job too. The race
-# this closes can't be forced, so these check the mechanism: .NET's start lock
-# is found (without it the kit falls back to Process.Start), grandchildren are
-# in the job, output isn't held open by a plain Process.Start elsewhere, and
-# the fallback still works.
+# Windows creates the program inside the kit's Job Object, so an immediate child
+# is in it too. The race can't be forced, so these check the mechanism: the
+# start lock is found, grandchildren are in the job, output isn't held by
+# another start, and the fallback works.
 $lockKind = [PkChildProcessJob]::StartLockKind
 Test-Assert ($lockKind -match '^(Monitor|Lock):s_[Cc]reateProcessLock$') ("the kit holds .NET's process-start lock on this runtime (" + $lockKind + "); if not, a new .NET changed it and the kit is back to Process.Start")
 
@@ -4128,11 +4084,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AN' "static checks on the kit's own code") {
-# Rules that are easy to break in one place without any other test noticing:
-# the dispatcher's copied blocks drifting apart, a user callback called
-# without the continue/break guard, an empty catch with no reason. Each check
-# reads the kit's source, then an edited copy that breaks the rule once, so a
-# check that has stopped seeing anything fails too.
+# Rules easy to break in one place unnoticed: copied blocks drifting apart, a
+# callback called without the continue/break guard, an empty catch with no
+# reason. Each check runs on the kit, then on a copy that breaks it once.
 $anSource = [System.IO.File]::ReadAllText($kitSource)
 
 function Get-HarnessCodeText {
@@ -4162,12 +4116,10 @@ function Get-HarnessDispatchCore {
 }
 
 function Get-HarnessFinalizePassDrift {
-    # The dispatcher's three poll/finalize passes (main loop, graceful wait,
-    # final pass) are copies on purpose: a shared function cost too much per
-    # job on 5.1. They must match apart from two intended differences: the
-    # final pass has no time-limit check (what's left is force-stopped right
-    # after), and each invariant message names its own pass. Returns what's
-    # wrong; empty when they match.
+    # The dispatcher's three poll/finalize passes are copies on purpose (a
+    # shared function costs too much per job on 5.1). They must match, apart
+    # from the final pass's missing time-limit check and each invariant
+    # message's pass name.
     param([string]$Source)
     $problems = [System.Collections.Generic.List[string]]::new()
     $core = Get-HarnessDispatchCore -Source $Source
@@ -4235,14 +4187,9 @@ function Get-HarnessForceStopDrift {
 }
 
 function Get-HarnessUnguardedCallbacks {
-    # Every call of a user callback (`& $cb`, `. $cb`, `& $h['cb']`) must be
-    # Invoke-PkCallback's guard or its inlined copy: `$flag = $false`, then
-    # `do { & $cb ...; $flag = $true } while ($false)`, then
-    # `if (-not $flag) { <loop warning> }`. `$cb.Invoke()` skips the guard
-    # altogether, so it's refused. The variables below hold the kit's own
-    # helpers, not callbacks; a new helper captured into a variable goes on
-    # this list. Invoke-PkRun's `& $ScriptBlock` is the run itself, not called
-    # from a loop. Returns @{ Calls; Problems }.
+    # Every user-callback call must be Invoke-PkCallback's guard or its inlined
+    # copy, and $cb.Invoke() is refused. The variables listed hold the kit's own
+    # helpers; a new one goes on the list. Returns @{ Calls; Problems }.
     param([string]$Source)
     $internal = @('$pkNewBatchResult', '$pkGetStartFailureCause', '$pkGetJobTimeLimit', '$pkGetJobOutputLimit', '$pkGetJobSwitch', '$pkStopExitedJobTree', '$pkReportStartFailure', '$pkStartProcessCore', '$pkWriteCallbackLoopWarning', '$pkWriteMessage', '$pkCompleteProcess')
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -4367,18 +4314,10 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AP' "repeated runs don't leak handles, threads or runspaces") {
-# Counted after a warm-up: the first runs grow the thread pool and JIT
-# caches (on 5.1, handles climb about 100 over the first 20 runspace runs,
-# then hold). After that the handle count still jumps by a few hundred and
-# back between runs, on both runtimes and with a bare RunspacePool too, so
-# one reading before and one after isn't enough: this compares the lowest
-# reading over the last 20 warm-up runs with the lowest over the last 20
-# measured ones. A leak raises that floor; the jumps don't. A leak of one
-# handle, thread or runspace per run shows well past these margins. For the
-# runspace engine the handle count isn't checked: it can sit 250-450 higher
-# for 10-50 runs at a time, the same with a bare RunspacePool, which hides
-# any leak worth looking for. Its thread and runspace counts are exact, and
-# catch a pool or runspace left open.
+# After a warm-up (thread pool, JIT), the lowest handle, thread and runspace
+# count over the last 20 warm-up runs against the last 20 measured: counts swing
+# by hundreds between runs, but a leak raises the floor. The runspace engine's
+# handles aren't checked: they swing too far.
 function Get-HarnessResourceCount {
     [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
     $me = [System.Diagnostics.Process]::GetCurrentProcess()
@@ -4431,11 +4370,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AQ' "killing PowerShell outright leaves no programs running") {
-# The README's "no orphans": PowerShell killed with Stop-Process -Force runs
-# no cleanup at all, so only the kit's Job Object can end its programs. A
-# child PowerShell starts 3 `cmd /c ping` jobs and is killed; none of the
-# pings may survive. Both start paths: created inside the job, and
-# Process.Start then added to it.
+# The README's "no orphans": PowerShell killed with Stop-Process -Force runs no
+# cleanup, so only the Job Object can end its programs. A child PowerShell
+# starts 3 pings and is killed; none may survive, on either start path.
 $killScript = Join-Path $env:TEMP ("pk-hardkill-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($killScript, @'
 param([string]$Kit, [int]$Fallback)
@@ -4495,10 +4432,8 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AR' "both start paths give the same results") {
-# Creating a program inside the Job Object re-does what Process.Start does
-# (command line, environment, working folder, output encoding, exit code),
-# and Process.Start is the fallback when that can't be used. One table, run
-# both ways, must come back the same.
+# The in-job start re-does Process.Start's work, and Process.Start is its
+# fallback: one table, run both ways, must come back the same.
 $parityExe = Join-Path $env:TEMP ("pk-parity-" + [guid]::NewGuid().ToString("N") + ".exe")
 $paritySrc = [System.IO.Path]::ChangeExtension($parityExe, '.cs')
 [System.IO.File]::WriteAllText($paritySrc, @'
@@ -4558,11 +4493,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AS' "a callback that throws while programs run") {
-# The exception comes out of the call, every program is killed, and a shared
-# budget gets every slot back. Each case throws once a long ping is running;
-# its count (-n 53) marks it for the check afterwards. Groups: 'long' first
-# (the ping), then 'quick' ones (cmd /c exit 0), or empty ones for
-# -GroupReleaseCheck, which is only asked about groups with no jobs.
+# A callback that throws: the exception comes out, every program is killed, and
+# a shared budget gets its slots back. Each case throws once a long ping (-n 53)
+# runs.
 function Get-HarnessMarkedPings {
     return ,@(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { [string]$_.CommandLine -like '* -n 53 *' })
 }
@@ -4609,10 +4542,8 @@ foreach ($throwName in 'PollCallback', 'GroupCompleteCallback', 'JobBuilder', 'G
 $throwBudget.Dispose()
 
 # The runspace engine: a throwing -ResultHandler, -PollCallback or
-# -NextJobProvider stops the run, stops the running workers (their pipelines
-# are stopped, then the pool closes) and lets the exception out. Each worker
-# notes when it starts and sleeps in 25 ms steps, so a stop lands at once;
-# each throwing callback first waits for two workers to be running.
+# -NextJobProvider stops the run and its workers and lets the exception out.
+# Each throws once two workers run.
 $rsWorker = {
     param([int]$Id, [int]$Ms, $Seen)
     $Seen[$Id] = 'started'
@@ -4706,10 +4637,9 @@ $null = Invoke-PkProcessDispatch -MaxConcurrent 1 `
     -JobFinalize { param($job, $pending) }
 Test-Assert ($glSeen.Count -eq 1 -and $glSeen[0] -is [array] -and ($glSeen[0] -join ',') -eq 'a,b,c' -and $script:messages.Count -eq 0) ("-GroupProvider returning ,@('a', 'b', 'c') gives one group holding the list, without a warning (" + $glSeen.Count + " group(s))")
 
-# -GroupProvider outputting several values in one call: they're one group, as
-# without the comma, and the run warns once, with how many arrived. One value,
-# $null, nothing, and a list returned with a comma (one value, even holding one
-# item) aren't warned about. Each provider gives two groups, if it gives any.
+# -GroupProvider outputting several values in one call: one group, with one
+# warning. One value, $null, nothing and a list returned with a comma aren't
+# warned about.
 $gvCases = [ordered]@{
     'one value'                   = @{ Provider = { if ($gv.Calls++ -ge 2) { return $null }; return ('g' + $gv.Calls) }; Groups = 'g1|g2'; Count = 0 }
     '$null'                       = @{ Provider = { return $null }; Groups = ''; Count = 0 }
@@ -4765,11 +4695,8 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AU' "time limits that can't work are refused up front") {
-# NaN and +Infinity for -TimeoutSeconds acted as no limit; a negative wait
-# either waited until the program (or the leftover child holding its output)
-# ended, defeating the parameter, or failed later with .NET's own message.
-# Each must be refused before anything starts, naming the command and the
-# parameter. 0 stays meaningful: no limit, or don't wait.
+# NaN, +Infinity and negative waits must be refused before anything starts,
+# naming the command and parameter; 0 means no limit, or don't wait.
 Reset-Harness
 $tlJob = @{ FilePath = $cmdExe; Arguments = '/d /c exit 0' }
 $tlDispatch = @{
@@ -4817,12 +4744,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AV' "the tree kill with many programs, or a taskkill that hangs") {
-# One taskkill command line for every program hit Windows' 32,767-character
-# limit at roughly 2,500-3,000 programs, so taskkill couldn't start and only
-# the programs themselves were killed, not their children. And a taskkill
-# still running after its wait was left running. These drive the tree kill's
-# core through its test parameters: a shorter argument limit, a shorter wait,
-# and a stand-in for taskkill that logs its arguments and can hang.
+# The tree kill's core through its test parameters: a shorter argument limit
+# (one taskkill line per few thousand programs), a shorter wait, and a stand-in
+# taskkill that logs and can hang.
 $tkKit = Get-Module ParallelKit
 $tkIds = [int[]](1000000..1002999)
 $tkLimit = 32000 - (Join-Path $env:SystemRoot 'System32\taskkill.exe').Length
@@ -4922,10 +4846,8 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AW' "when a program can't be created in the Job Object") {
-# A start whose setup fails (pipes, the attribute list, the job attribute)
-# falls back to Process.Start and the Job Object just after, with a warning
-# shown once, since that costs the cleanup of a child the program starts
-# straight away. The harness's own switch to that path stays quiet.
+# A start whose setup fails falls back to Process.Start and then the job, with
+# one warning; the harness's own switch to that path stays quiet.
 Reset-Harness
 $fbReset = [PkChildProcessJob].GetMethod('TestResetFallbackWarning')
 if ($null -ne $fbReset) { $null = $fbReset.Invoke($null, @()) }
@@ -4965,10 +4887,9 @@ foreach ($rsPath in 'CreatedInJob', 'Process.Start', 'batch') {
     foreach ($rsAfter in 0, 1) {
         if ($rsPath -eq 'batch' -and $rsAfter -eq 0) { continue }
         $rsW++
-        # On the Process.Start path a program runs before it's added to its Job
-        # Object, so a child it starts straight away can escape it (the gap the
-        # README's Limits gives for AddedToJob). There the tagged ping starts a
-        # second later, and the failing Run waits until it's up.
+        # On the Process.Start path a child started at once can escape the job
+        # (README Limits, AddedToJob), so there the tagged ping starts a second
+        # later.
         $rsArgs = '/d /c ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
         $rsDelayMs = 0
         if ($rsPath -eq 'Process.Start') { $rsArgs = '/d /c ping -n 2 127.0.0.1 >nul & ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'; $rsDelayMs = 2500 }
@@ -4991,11 +4912,9 @@ foreach ($rsPath in 'CreatedInJob', 'Process.Start', 'batch') {
     }
 }
 
-# The same once the program has exited before the rollback: what it left
-# running is still ended, through its tree job (a kill of the program itself
-# passes over one that has exited). TestFailRunDelayMs holds the failing Run
-# until cmd.exe, which only starts the ping, is gone. On the Process.Start path
-# the ping starts a second later, as above.
+# The same once the program has exited before the rollback: its tree job still
+# ends what it left. TestFailRunDelayMs holds the failing Run until cmd.exe is
+# gone.
 foreach ($rxPath in 'CreatedInJob', 'Process.Start') {
     $rsW++
     $rxArgs = '/d /c start "" /b ping -n 30 -w ' + $rsW + ' 127.0.0.1 >nul'
@@ -5087,13 +5006,10 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AX' "output held open by a leftover child is cut short, not lost") {
-# The test program writes "out" and "err", then leaves a copy of itself
-# holding one of the two open for 3 s, writing nothing. The copy is started
-# with a handle list, so it inherits only that pipe: cmd's `start /b`, and
-# even .NET's Process.Start, hand a child both. Modes: stdout / stderr (the
-# stream left held), partial (stdout held, ending in half a UTF-8
-# character), split (no copy; a UTF-8 character written in two parts,
-# 300 ms apart).
+# The test program writes out and err, then leaves a copy of itself holding one
+# of them open for 3 s, started with a handle list so it inherits only that
+# pipe. Modes: stdout, stderr, partial (ends in half a UTF-8 character), split
+# (a character in two writes).
 $holdExe = Join-Path $env:TEMP ("pk-hold-" + [guid]::NewGuid().ToString("N") + ".exe")
 $holdSrc = [System.IO.Path]::ChangeExtension($holdExe, '.cs')
 [System.IO.File]::WriteAllText($holdSrc, @'
@@ -5225,13 +5141,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'AZ' "programs left holding their output don't hold up a new program's") {
-# Each holder is a ping, started by a cmd that exits at once, holding stdout
-# and stderr: two blocked reads. Enough of them to take more threads than the
-# pool's minimum. With the reads on pool threads, the new program's reads
-# queued behind the holders' while the pool grew a thread at a time, and it
-# came back empty at its stream timeout. In a fresh PowerShell: earlier
-# sections raise this one's pool minimum (the 20,000-job dispatch to over
-# 2000), and once raised, lowering it again doesn't bring back the slow growth.
+# Pings holding stdout and stderr, enough to take more threads than the pool's
+# minimum: a new program's reads mustn't wait behind theirs. In a fresh
+# PowerShell, since earlier sections raise the pool minimum.
 Reset-Harness
 $azScript = Join-Path $env:TEMP ("pk-heldreads-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($azScript, @'
@@ -5285,11 +5197,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BA' "after a stream timeout, the read drains without keeping the text") {
-# The read of a held stream goes on to its end, but nobody can get what it
-# reads after the result was handed over, so it isn't kept. The reader is
-# closed at the end of every stream, rather than at the next garbage
-# collection. Test-only reads that a build without them lacks count as a
-# failure, not an error.
+# A held stream's read goes on to its end without keeping what it reads after
+# the result, and its reader is closed at the end. A build without the test-only
+# reads fails, not errors.
 Reset-Harness
 function Get-HarnessReadState($Task, [string]$Name) {
     try { return $Task.$Name } catch { return 'missing' }   # an older build has no such test-only read
@@ -5481,11 +5391,9 @@ Test-Assert ($bcOut.Errors.Count -eq 0) ("a mandatory CancelToken and Mandatory 
 $bcOut = Invoke-PkRunspaceBatch -MaxConcurrent 2 -JobParams @(@{ A = 1 }) -WorkerScript { param([Parameter(Mandatory, ParameterSetName = 'A')]$A, [Parameter(Mandatory, ParameterSetName = 'B')]$B) $A }
 Test-Assert ($bcOut.Errors.Count -eq 0) ("a worker with parameter sets isn't refused for the other set's mandatory parameter (" + $bcOut.Errors.Count + " errors)")
 
-# A function's own scriptblock (${function:Name}) works as -WorkerScript, in
-# both forms, function f { param(...) } and function f(...): its parameters
-# are read, CancelToken is filled in, a missing mandatory one is refused up
-# front, and the function's own top level may use $script:, as a { } block's
-# may.
+# ${function:Name} as -WorkerScript, in both forms: its parameters are read,
+# CancelToken is filled in, a missing mandatory one is refused, and its top
+# level may use $script:.
 function Get-HarnessFnWorker { param([int]$Id, $CancelToken) return ([string]$Id + ':' + ($CancelToken -is [System.Threading.CancellationToken])) }
 function Get-HarnessFnWorkerInline([int]$Id, [Parameter(Mandatory)][string]$Name) { return ([string]$Id + $Name) }
 $bcFnResults = [System.Collections.Generic.List[object]]::new()
@@ -5654,10 +5562,8 @@ Test-Assert ($beR.Stdout -ceq "01234HIJ`r`n" -and $beR.StdoutDroppedChars -eq 12
 $beR = Get-HarnessCapRun -Arguments '/d /c 1>&2 echo 0123456789ABCDEFGHIJ' -Cap 10
 Test-Assert ($beR.Stderr -ceq "01234HIJ`r`n" -and $beR.StderrDroppedChars -eq 12 -and $beR.StdoutDroppedChars -eq 0) ("stderr is capped the same way, on its own ('" + ([string]$beR.Stderr -replace "`r", '\r' -replace "`n", '\n') + "', dropped " + $beR.StderrDroppedChars + ")")
 
-# A cut never splits a surrogate pair. cmd /u writes UTF-16: four emoji are
-# 8 characters, plus CRLF. A cap of 7 puts the head's end inside a pair (its
-# first half, and the slot, go to the tail) and the tail's start inside
-# another.
+# A cut never splits a surrogate pair. Four emoji plus CRLF under a cap of 7:
+# the head's end and the tail's start both land inside pairs.
 $beEmoji = [char]::ConvertFromUtf32(0x1F600)
 $beR = Get-HarnessCapRun -Arguments ('/d /u /c echo ' + $beEmoji * 4) -Cap 7 -Encoding 'unicode'
 $beText = [string]$beR.Stdout
@@ -5680,7 +5586,7 @@ Test-Assert ($null -eq $beText) ("the same for an emoji under a cap of 2, a<emoj
 # Long output: what's held stays within the cap while the program writes,
 # and the count adds up to the whole.
 $beLoop = '/d /c for /l %i in (1,1,20000) do @echo line%i'
-$beWhole = $null; try { $beWhole = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $beLoop -TimeoutMs 120000 } catch { }
+$beWhole = $null; try { $beWhole = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $beLoop -TimeoutMs 120000 } catch { }   # checked below: no result fails the assertion
 $beHeldMax = 0; $beErr = $null; $beR = $null
 try {
     $beJob = Start-PkProcess -FilePath $cmdExe -Arguments $beLoop -MaxOutputChars 1000
@@ -5757,10 +5663,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BF' "a kill reaches a child whose parent already exited") {
-# The program pings for a second, runs an inner cmd that starts a ping
-# (-w 4325) and exits at once, leaving that ping orphaned, then pings
-# (-w 4326) itself. taskkill /T finds a tree through parent PIDs, so it
-# missed the orphan; each program's own Job Object doesn't.
+# The program leaves an orphaned ping (-w 4325) through an inner cmd, then pings
+# itself (-w 4326). taskkill /T can't find the orphan; the program's Job Object
+# can.
 Reset-Harness
 function Get-HarnessTagPings([string]$Tag) { return @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w $Tag %'") }
 function Stop-HarnessTagPings { foreach ($tag in '4325', '4326', '4327') { foreach ($p in (Get-HarnessTagPings $tag)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } } }
@@ -6001,10 +5906,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BI' "programs get NUL as stdin, unless -InheritStdin") {
-# In a fresh PowerShell with a file as its stdin, on each start path. cmd's
-# set /p on a file takes one line and leaves the rest, so each program here
-# that inherits stdin reads the next line, and one that doesn't reads nothing.
-# Each is time-limited: a program left reading would otherwise hang the test.
+# A fresh PowerShell with a file as stdin, on each start path: a program that
+# inherits it reads the next line, one that doesn't reads nothing. Each is
+# time-limited.
 Reset-Harness
 $biScript = Join-Path $env:TEMP ("pk-bi-" + [guid]::NewGuid().ToString("N") + ".ps1")
 $biInput = [System.IO.Path]::ChangeExtension($biScript, '.txt')
@@ -6085,10 +5989,9 @@ try {
     foreach ($biFile in $biScript, $biInput, $biBat) { [System.IO.File]::Delete($biFile) }
 }
 
-# A console whose input code page is UTF-8: on .NET Framework, Process.Start
-# writes a byte-order mark into a redirected stdin, which a program would read
-# as input. Only the fallback path on 5.1, where Process.Start takes no
-# encoding for it. Read back through findstr, which prints any line it gets.
+# A UTF-8 console input code page: on .NET Framework, Process.Start writes a
+# byte-order mark into a redirected stdin (5.1's fallback path only). Read back
+# through findstr.
 Reset-Harness
 $biScript = Join-Path $env:TEMP ("pk-bi-" + [guid]::NewGuid().ToString("N") + ".ps1")
 [System.IO.File]::WriteAllText($biScript, @'
@@ -6113,10 +6016,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BJ' "-KillTreeOnExit: what a program left running goes when it exits") {
-# Each program leaves a ping behind (-w 4328, so this section can find and
-# kill its own) and exits with code 5 about a second in: by then it's in its
-# tree job on both start paths. The ping holds the program's output, except
-# where the test says it holds none.
+# Each program leaves a ping (-w 4328) and exits with code 5 about a second in,
+# by when it's in its tree job. The ping holds its output unless the test says
+# otherwise.
 Reset-Harness
 function Get-HarnessLeftPingCount { return @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w 4328 %'").Count }
 function Stop-HarnessLeftPings { foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND CommandLine LIKE '%-w 4328 %'")) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }
@@ -6263,7 +6165,7 @@ try {
     $bjOrphanCases = @(
         @{ Name = 'a time-limit kill'; Run = { $r = Invoke-HarnessTreeDispatch @{ TimeoutSeconds = 2; StreamTimeoutMs = 500 } @{} $bjOrphan } }
         @{ Name = "an abort's force-stop"; Run = { $bjTicks = @{ N = 0 }; $r = Invoke-HarnessTreeDispatch @{ AbortTimeoutSeconds = 0; StreamTimeoutMs = 500; PollCallback = { param($x) $bjTicks.N++; if ($bjTicks.N -eq 20) { Request-PkAbort } }.GetNewClosure() } @{} $bjOrphan; Reset-PkAbortState } }
-        @{ Name = "Invoke-PkProcessWithTimeout's limit"; Run = { try { $null = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $bjOrphan -TimeoutMs 2000 -StreamTimeoutMs 500 } catch { } } }
+        @{ Name = "Invoke-PkProcessWithTimeout's limit"; Run = { try { $null = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments $bjOrphan -TimeoutMs 2000 -StreamTimeoutMs 500 } catch { } } }   # the limit throws by design; the pings and warnings are checked
     )
     try {
         foreach ($bjCase in $bjOrphanCases) {
@@ -6323,10 +6225,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BK' "the worker-safety check looks a module up once") {
-# Whether a worker can load the module a command comes from is asked of
-# Get-Module -ListAvailable, which searches all of PSModulePath on 5.1. Counted
-# with a stand-in Get-Module inside the kit, and two modules of the harness's
-# own: one on PSModulePath, one imported by path from elsewhere.
+# Get-Module -ListAvailable searches all of PSModulePath on 5.1: counted with a
+# stand-in inside the kit, and two modules, one on PSModulePath and one imported
+# by path.
 Reset-Harness
 $bkRoot = Join-Path $env:TEMP ("pk-bk-" + [guid]::NewGuid().ToString("N"))
 $bkTag = [guid]::NewGuid().ToString("N").Substring(0, 8)
@@ -6634,10 +6535,8 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BN' "the C# in Source/ and in ParallelKit.ps1 match") {
-# The C# is edited in Source/*.cs, and Build/Update-ParallelKitCSharp.ps1
-# copies it into ParallelKit.ps1's Add-Type blocks. Its checks are tested on a
-# copy of the kit and its sources in %TEMP%. Compiling (-Compile) needs the
-# .NET SDK, so it's checked by CI's C# job, not here.
+# Build/Update-ParallelKitCSharp.ps1's checks, on a copy of the kit and its
+# sources in %TEMP%. -Compile needs the .NET SDK, so CI's C# job checks it.
 $bnScript = Join-Path $PSScriptRoot 'Build\Update-ParallelKitCSharp.ps1'
 $null = & $bnScript -Check 6>$null
 Test-Assert ($LASTEXITCODE -eq 0) "ParallelKit.ps1's C# matches Source/*.cs (Build/Update-ParallelKitCSharp.ps1 -Check)"
@@ -6683,10 +6582,9 @@ Write-Host ""
 
 # ==============================================================================
 if (Test-HarnessSection 'BO' "a program or working folder past 260 characters starts by its short name") {
-# Windows refuses a program path of 260 characters or more, and a working
-# folder of 259 or more, even with long paths enabled; the kit tries once more
-# with their 8.3 short names. Those exist only where the volume makes them, so
-# the cases that need them skip without.
+# Windows won't start a program by a 260+ character path or in a 259+ folder;
+# the kit retries with 8.3 short names, which exist only where the volume makes
+# them, so those cases skip without.
 Reset-Harness
 $boPrefix = [string][char]92 + [char]92 + '?' + [char]92
 $boRoot = Join-Path $env:TEMP ("pk-harness-bo-" + $PID)

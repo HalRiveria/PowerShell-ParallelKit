@@ -257,16 +257,8 @@ public sealed class PkStartedProcess
     public StreamReader Stderr;
 }
 
-// Reads one output stream to its end, in chunks, so what has arrived can be
-// taken at any time (Snapshot): a leftover child can hold the stream open long
-// after the program exits. The read goes on to the end either way, so no writer
-// blocks on a full pipe.
-//
-// No text ends in half a character. With a cap, the first and last halves are
-// kept and DroppedChars counts the rest.
-//
-// Each read has its own thread, not a pool one: held streams would otherwise
-// use up the pool and stall new programs' reads.
+// Reads an output stream to its end on a thread of its own, so what has
+// arrived can be taken at any time (Snapshot) while a leftover child holds it.
 public sealed class PkStreamReadTask : Task<string>
 {
     private sealed class Buffer
@@ -613,15 +605,8 @@ public static class PkChildProcessJob
     }
 
     // ---- Starting a program inside the job from its first instruction ----
-    //
-    // Process.Start can only be followed by Assign, so a child started at once
-    // can escape the job. TryStart has Windows put the program in the job as it
-    // creates it (PROC_THREAD_ATTRIBUTE_JOB_LIST), and otherwise starts it as
-    // Process.Start does.
-    //
-    // It holds .NET's start lock (found by reflection), so no other start
-    // inherits our pipe ends, and returns null for Process.Start plus Assign
-    // when it can't.
+    // Process.Start then Assign lets an immediate child escape the job, so
+    // TryStart creates the program in it, holding .NET's start lock.
 
     private const uint CREATE_SUSPENDED = 0x4;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x400;
@@ -913,10 +898,8 @@ public static class PkChildProcessJob
         return nul;
     }
 
-    // Starts the program in the job, or returns null when it can't safely (the
-    // caller then uses Process.Start and Assign), with fallbackReason for the
-    // one-time warning. Throws Win32Exception as Process.Start does. encoding
-    // null: the console's code page.
+    // Starts the program in the job, or returns null (with fallbackReason) for
+    // Process.Start and Assign. Throws as Process.Start does.
     public static PkStartedProcess TryStart(string fileName, string arguments, string workingDirectory, Encoding encoding, bool inheritStdin, out string fallbackReason)
     {
         fallbackReason = null;
@@ -1950,8 +1933,8 @@ function Stop-PkProcessTreeCore {
         } catch { }  # taskkill missing or blocked: the fallback below still kills each process itself
     }
     # taskkill fails if any process in a tree couldn't be killed, even when it
-    # killed the program, so a listed process now gone counts as killed. Only
-    # Stop-PkTimedOutJob reads the result.
+    # killed the program, so a listed process now gone counts as killed.
+    # Stop-PkProgramTree reads the result.
     if (-not $killed) {
         foreach ($p in $alive) { if ($p.HasExited) { $killed = $true; break } }
     }
@@ -1990,9 +1973,9 @@ function Split-PkTaskkillArgumentList {
 }
 
 function Stop-PkJobProcess {
-    # The dispatcher's force-stop: every running job's tree in one
-    # Stop-PkProcessTree call (one taskkill), then, with -KillTreeOnExit, what
-    # an exited program left. A .Proc that isn't a Process is skipped.
+    # The force-stop (the dispatcher's, and Invoke-PkProcessWithTimeout's
+    # cleanup): every running job in one Stop-PkProcessTree call, each killed
+    # one's tree job checked (warning with -Why), then -KillTreeOnExit's leftovers.
     param([System.Collections.Generic.List[hashtable]]$Jobs, [string]$Why = 'a force-stop')
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     $running = @(foreach ($p in $procs) { if ($p.HasExited -eq $false) { $p } })
@@ -2417,7 +2400,7 @@ function Invoke-PkProcessWithTimeout {
             if ($stopped -eq 'Refused') { Write-PkKillTreeWarning -ProcessId $job['Proc'].Id -Why $(if ($remainingMs -le 0) { 'its time limit' } else { 'an abort' }) }
             # Let the reads finish (the kill closes their pipes) before the
             # process is disposed. Bounded.
-            try { $null = [System.Threading.Tasks.Task]::WaitAll(@($job['StdoutTask'], $job['StderrTask']), 500) } catch { }
+            try { $null = [System.Threading.Tasks.Task]::WaitAll(@($job['StdoutTask'], $job['StderrTask']), 500) } catch { }   # a read error doesn't matter: the throw below reports the kill
             if ($stopped -eq 'NotKilled' -or $stopped -eq 'Unknown') { throw ("'" + $FilePath + "' " + $stopWhy + ", and couldn't be killed: process " + $job['Proc'].Id + " may still be running") }
             throw ("'" + $FilePath + "' " + $stopWhy + " - killed")
         }

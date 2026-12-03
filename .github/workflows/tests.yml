@@ -94,10 +94,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The C# in Source/: ParallelKit.ps1 carries the same code, and it compiles
-  # with no warnings as C# 5 with the .NET Framework's compiler (Add-Type's on
-  # Windows PowerShell 5.1), and with the .NET SDK for the .NET pwsh runs on,
-  # with the analyzer rules the script lists.
+  # Source/'s C# matches ParallelKit.ps1's copy and compiles warning-free as C# 5
+  # with both .NET Framework's compiler and the .NET SDK.
   csharp:
     name: C#
     runs-on: windows-latest
