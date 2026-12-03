@@ -27,6 +27,9 @@ permissions:
 env:
   # As in tests.yml: the harness's console-event checks must run here.
   PK_HARNESS_NO_SKIP: '1'
+  # As in tests.yml: a harness with no new assertion for this long is dumped
+  # and killed by its own watchdog.
+  PK_HARNESS_WATCHDOG_MINUTES: '2'
   # Empty for a version's branch: the whole harness.
   SECTIONS: ${{ github.event_name != 'push' && 'MODULE' || '' }}
 
@@ -36,13 +39,14 @@ jobs:
   test:
     name: Module
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name || '' }}
 
       - name: Run the harness on the module
+        timeout-minutes: 16
         shell: powershell
         env:
           PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
@@ -52,9 +56,10 @@ jobs:
           & powershell.exe @harness
           exit $LASTEXITCODE
 
-      # As in tests.yml: the dumps of section AH cases that hung, if any.
+      # As in tests.yml: the dumps of section AH cases that hung, and of the
+      # harness itself if its watchdog found it hung, if any.
       - name: Upload the dumps of cases that hung
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: module-dumps-5.1
@@ -66,13 +71,14 @@ jobs:
   test-pwsh:
     name: Module (PowerShell 7)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name || '' }}
 
       - name: Run the harness on the module under pwsh
+        timeout-minutes: 16
         shell: pwsh
         env:
           PK_HARNESS_DUMP_DIR: ${{ runner.temp }}\pk-harness-dumps
@@ -83,7 +89,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Upload the dumps of cases that hung
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: module-dumps-pwsh
