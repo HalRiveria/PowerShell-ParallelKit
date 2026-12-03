@@ -265,9 +265,11 @@ public static class PkChildProcessJob
 
     // Harness only: start programs without a tree job, to test the taskkill
     // path; or have TryStart's first CreateProcess, with the tree job, count
-    // as refused, to test its retry without one.
+    // as refused, to test its retry without one. TestFailTerminate makes
+    // KillTree's TerminateJobObject count as refused, leaving the tree running.
     public static bool TestNoTreeJob = false;
     public static bool TestRefuseTreeJob = false;
+    public static bool TestFailTerminate = false;
 
     private static void AddTree(Process process, IntPtr treeJob)
     {
@@ -286,7 +288,7 @@ public static class PkChildProcessJob
         try
         {
             j.DangerousAddRef(ref added);
-            ended = TerminateJobObject(j.DangerousGetHandle(), 1);
+            ended = !TestFailTerminate && TerminateJobObject(j.DangerousGetHandle(), 1);
         }
         catch (ObjectDisposedException) { return false; }   // released meanwhile: taskkill instead
         finally { if (added) { j.DangerousRelease(); } }
@@ -621,12 +623,14 @@ public static class PkChildProcessJob
     public static void TestResetFallbackWarning() { Interlocked.Exchange(ref _fallbackWarned, 0); }
     // The same, once each, for a Job Object that couldn't be set up when
     // first needed, for a running program Windows wouldn't add to it, and for
-    // -KillTreeOnExit on a program without a tree job.
-    private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0;
+    // -KillTreeOnExit on a program without a tree job, or whose tree job
+    // Windows wouldn't end.
+    private static int _initWarned = 0, _assignWarned = 0, _noTreeWarned = 0, _killTreeWarned = 0;
     public static bool ClaimInitWarning() { return Interlocked.Exchange(ref _initWarned, 1) == 0; }
     public static bool ClaimAssignWarning() { return Interlocked.Exchange(ref _assignWarned, 1) == 0; }
     public static bool ClaimNoTreeWarning() { return Interlocked.Exchange(ref _noTreeWarned, 1) == 0; }
-    public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); Interlocked.Exchange(ref _noTreeWarned, 0); }
+    public static bool ClaimKillTreeWarning() { return Interlocked.Exchange(ref _killTreeWarned, 1) == 0; }
+    public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); Interlocked.Exchange(ref _noTreeWarned, 0); Interlocked.Exchange(ref _killTreeWarned, 0); }
 
     private static StringBuilder BuildCommandLine(string fileName, string arguments)
     {
