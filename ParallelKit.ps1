@@ -3446,7 +3446,8 @@ function Get-PkWorkerSafeFunctionName {
 
 function Get-PkHandlerParamCount {
     # How many parameters a callback declares, or -1 if it has no param()
-    # block (it takes whatever it's given, in $args).
+    # block (it takes whatever it's given, in $args). Invoke-PkRunspaceBatch
+    # reads a -WorkerScript's parameters the same way.
     param([Parameter(Mandatory)][scriptblock]$Callback)
     $ast = $Callback.Ast
     if ($ast -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
