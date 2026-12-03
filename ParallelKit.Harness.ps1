@@ -6492,6 +6492,84 @@ try {
 Write-Host ""
 }
 
+# ==============================================================================
+if (Test-HarnessSection 'BO' "a program or working folder past 260 characters starts by its short name") {
+# Windows refuses a program path of 260 characters or more, and a working
+# folder of 259 or more, even with long paths enabled; the kit tries once more
+# with their 8.3 short names. Those exist only where the volume makes them, so
+# the cases that need them skip without.
+Reset-Harness
+$boPrefix = [string][char]92 + [char]92 + '?' + [char]92
+$boRoot = Join-Path $env:TEMP ("pk-harness-bo-" + $PID)
+$boDir = $boRoot
+foreach ($c in 'a', 'b', 'c', 'd', 'e') { $boDir = Join-Path $boDir ([string]$c * 60) }
+$boExe = Join-Path $boDir 'pk-bo-cmd.exe'
+$boText = Join-Path $boDir 'pk-bo-text.exe'
+$boMissing = Join-Path $boDir 'pk-bo-missing.exe'
+try {
+    $null = [System.IO.Directory]::CreateDirectory($boPrefix + $boDir)
+    [System.IO.File]::Copy($cmdExe, $boPrefix + $boExe)
+    # Short name or not, Windows can't run this one: not a program.
+    [System.IO.File]::WriteAllText($boPrefix + $boText, 'not a program')
+    $boShortNames = [bool](@(& $cmdExe /d /c ('dir /x /ad "' + $boRoot + '"')) -match '\sAAAAAA~\d+\s')
+    Test-Assert ($boExe.Length -ge 260 -and $boDir.Length -ge 259) ("the test program's path is " + $boExe.Length + " characters, its folder " + $boDir.Length)
+
+    $boCommandLine = '/d /c echo %CMDCMDLINE%& exit 7'
+    $boCommands = @(
+        @{ Name = 'program'; FilePath = $boExe; Arguments = $boCommandLine }
+        @{ Name = 'folder'; FilePath = $cmdExe; Arguments = '/d /c cd& exit 7'; WorkingDirectory = $boDir }
+        @{ Name = 'both'; FilePath = $boExe; Arguments = '/d /c cd& exit 7'; WorkingDirectory = $boDir }
+        @{ Name = 'missing'; FilePath = $boMissing; Arguments = '/d /c exit 7' }
+        @{ Name = 'not a program'; FilePath = $boText; Arguments = '/d /c exit 7' }
+        @{ Name = 'missing folder'; FilePath = $cmdExe; Arguments = '/d /c exit 7'; WorkingDirectory = (Join-Path $boDir 'pk-bo-missing') }
+    )
+    foreach ($boPath in 'job', 'fallback') {
+        [PkChildProcessJob]::TestUseProcessStart = ($boPath -eq 'fallback')
+        try { $boBatch = Invoke-PkProcessBatch -Commands $boCommands -MaxConcurrent 2 }
+        finally { [PkChildProcessJob]::TestUseProcessStart = $false }
+        $boRows = @{}
+        foreach ($br in $boBatch.Results) { $boRows[$br.Command['Name']] = $br }
+        $boLabel = $(if ($boPath -eq 'job') { 'CreatedInJob' } else { 'Process.Start' })
+
+        if ($boShortNames) {
+            # The program runs by its short name, with nothing added to its
+            # command line: no long path in front of the arguments.
+            $r = $boRows['program']
+            $boLine = ([string]$r.Stdout).Trim()
+            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boLine -match '^"[^"]*\\EEEEEE~\d\\PK-BO-~\d\.EXE" /d /c echo ') ("a program past 260 characters runs by its short name, its arguments as given, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boLine }) + ")")
+            $r = $boRows['folder']
+            $boCd = ([string]$r.Stdout).Trim()
+            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boCd -like '*\EEEEEE~*') ("a working folder past 259 characters is used by its short name, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boCd }) + ")")
+            $r = $boRows['both']
+            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and ([string]$r.Stdout).Trim() -ceq $boCd) ("and both at once, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { ([string]$r.Stdout).Trim() }) + ")")
+        } else {
+            Test-Skip ("a program and a working folder past 260 characters, by their short names, " + $boLabel + ": " + $env:TEMP + "'s volume doesn't make 8.3 short names")
+        }
+
+        # No short name (the file doesn't exist), or the short name fails
+        # too (not a program): the error is the first try's, for the path
+        # given. Without a short name it also says the length is why.
+        foreach ($boCase in @(@{ N = 'missing'; Note = "*The program's path is * characters: Windows won't start a program by a path of 260 or more*Use a shorter path." }, @{ N = 'not a program'; Note = $null }, @{ N = 'missing folder'; Note = "*The working folder's path is * characters: Windows won't start a program in a folder of 259 or more*Use a shorter path." })) {
+            $r = $boRows[$boCase.N]
+            $boGiven = $r.Command['FilePath']
+            $boNoteRight = $(if ($null -ne $boCase.Note) { $r.StartError -like $boCase.Note } else { $r.StartError -notlike '*Use a shorter path*' })
+            Test-Assert ($null -ne $r.StartError -and $r.StartError -like ("Start-PkProcess: could not start '" + $boGiven + "': *") -and $r.StartError -notlike '*\EEEEEE~*' -and $r.StartError -notlike '*PK-BO-~*' -and $boNoteRight -and $null -eq $r.ExitCode) ("a " + $boCase.N + " past 260 characters fails with the error for the path given" + $(if ($null -ne $boCase.Note) { ", saying the length is why" } else { "" }) + ", " + $boLabel + " (" + $r.StartError + ")")
+        }
+    }
+    if ($boShortNames) {
+        # The other entry points start through the same code.
+        $boTimeout = $null
+        $boTimeoutError = ''
+        try { $boTimeout = Invoke-PkProcessWithTimeout -FilePath $boExe -Arguments '/d /c cd& exit 7' -WorkingDirectory $boDir } catch { $boTimeoutError = [string]$_ }
+        Test-Assert ($null -ne $boTimeout -and $boTimeout.ExitCode -eq 7 -and ([string]$boTimeout.Stdout).Trim() -like '*\EEEEEE~*') ("Invoke-PkProcessWithTimeout too (" + $(if ($null -ne $boTimeout) { "exit " + $boTimeout.ExitCode } else { $boTimeoutError }) + ")")
+    }
+} finally {
+    [PkChildProcessJob]::TestUseProcessStart = $false
+    Remove-Item -LiteralPath $boRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host ""
+}
+
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
 if ($null -ne $moduleDir) {

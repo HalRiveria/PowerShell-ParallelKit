@@ -875,6 +875,44 @@ public static class PkChildProcessJob
     public static bool ClaimKillTreeWarning() { return Interlocked.Exchange(ref _killTreeWarned, 1) == 0; }
     public static void TestResetJobWarnings() { Interlocked.Exchange(ref _initWarned, 0); Interlocked.Exchange(ref _assignWarned, 0); Interlocked.Exchange(ref _noTreeWarned, 0); Interlocked.Exchange(ref _killTreeWarned, 0); }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
+
+    // The 8.3 short form of a full path, or null when it has none that differs:
+    // the path doesn't exist, isn't rooted, or the volume doesn't make short
+    // names. Asked with the \\?\ prefix, which works past 260 characters on
+    // both runtimes (without it, PowerShell 7 fails there); the answer comes
+    // back without it, since CreateProcess refuses a prefixed program path.
+    public static string GetShortPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) { return null; }
+        // .NET Framework throws here on characters like " and |; it's asked
+        // after a start has failed, and mustn't replace that error.
+        try { if (!Path.IsPathRooted(path)) { return null; } }
+        catch (ArgumentException) { return null; }
+        string full = path.Replace('/', '\\');
+        if (!full.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            if (full.StartsWith(@"\\", StringComparison.Ordinal)) { full = @"\\?\UNC\" + full.Substring(2); }
+            else if (full.Length > 1 && full[1] == ':' && full.Length > 2 && full[2] == '\\') { full = @"\\?\" + full; }
+            else { return null; }   // \folder or C:folder: relative to a current drive or folder
+        }
+        StringBuilder sb = new StringBuilder(full.Length + 1);
+        uint n = GetShortPathName(full, sb, (uint)sb.Capacity);
+        if (n == 0) { return null; }
+        if (n > sb.Capacity)
+        {
+            sb = new StringBuilder((int)n);
+            n = GetShortPathName(full, sb, (uint)sb.Capacity);
+            if (n == 0 || n > sb.Capacity) { return null; }
+        }
+        string s = sb.ToString();
+        if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { s = @"\\" + s.Substring(8); }
+        else if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { s = s.Substring(4); }
+        if (string.Equals(s, path, StringComparison.OrdinalIgnoreCase)) { return null; }
+        return s;
+    }
+
     private static StringBuilder BuildCommandLine(string fileName, string arguments)
     {
         // As Process.Start builds it: the program quoted unless it already is.
@@ -1786,6 +1824,7 @@ function Start-PkProcessCore {
     # script, and a $null process would be polled forever. The path handling
     # is in here too: it throws on characters Windows doesn't allow.
     $started = $null
+    $lengthNote = ""
     try {
         if ($WorkingDirectory) {
             if ($null -ne $here) { $WorkingDirectory = Resolve-PkFileSystemPath -Path $WorkingDirectory -Here $here -CallerState $CallerState }
@@ -1802,15 +1841,48 @@ function Start-PkProcessCore {
         # Process.Start, and the job just after (a child it starts at once
         # can miss it then).
         $fallbackReason = $null
-        $started = [PkChildProcessJob]::TryStart($psi.FileName, $psi.Arguments, $psi.WorkingDirectory, $encoding, $InheritStdin, [ref]$fallbackReason)
-        if ($null -eq $started) {
-            # Once per process: the cost is the same for every program after.
-            if ($null -ne $fallbackReason -and [PkChildProcessJob]::ClaimFallbackWarning()) {
-                Write-PkMessage ("[WARNING] Starting programs with Process.Start and adding them to the Job Object just after, because " + $fallbackReason + ". A child a program starts straight away (cmd /c tool.exe) can escape the cleanup if PowerShell is killed outright. Shown once.") -Level Warn
-            }
-            $proc = [System.Diagnostics.Process]::Start($psi)
-            if (-not $InheritStdin) {
-                try { $proc.StandardInput.Close() } catch { }   # nothing is written, so a failed close is a pipe whose program has already gone
+        $firstError = $null
+        while ($true) {
+            try {
+                $started = [PkChildProcessJob]::TryStart($psi.FileName, $psi.Arguments, $psi.WorkingDirectory, $encoding, $InheritStdin, [ref]$fallbackReason)
+                if ($null -eq $started) {
+                    # Once per process: the cost is the same for every program after.
+                    if ($null -ne $fallbackReason -and [PkChildProcessJob]::ClaimFallbackWarning()) {
+                        Write-PkMessage ("[WARNING] Starting programs with Process.Start and adding them to the Job Object just after, because " + $fallbackReason + ". A child a program starts straight away (cmd /c tool.exe) can escape the cleanup if PowerShell is killed outright. Shown once.") -Level Warn
+                    }
+                    $proc = [System.Diagnostics.Process]::Start($psi)
+                    if (-not $InheritStdin) {
+                        try { $proc.StandardInput.Close() } catch { }   # nothing is written, so a failed close is a pipe whose program has already gone
+                    }
+                }
+                break
+            } catch {
+                if ($null -ne $firstError) {
+                    # The short names failed too: the first error, for the paths given.
+                    $psi.FileName = $longFile
+                    $psi.WorkingDirectory = $longDir
+                    throw $firstError
+                }
+                $firstError = $_
+                # Windows refuses a program path of 260 characters or more and
+                # a working folder of 259 or more (it adds a backslash), on both
+                # start paths and even with long paths enabled. The 8.3 short
+                # names, where the volume has them, start fine: one more try
+                # with those.
+                $longFile = $psi.FileName
+                $longDir = $psi.WorkingDirectory
+                $shortFile = $null
+                $shortDir = $null
+                if ($longFile.Length -ge 260) { $shortFile = [PkChildProcessJob]::GetShortPath($longFile) }
+                if ($longDir.Length -ge 259) { $shortDir = [PkChildProcessJob]::GetShortPath($longDir) }
+                if ($null -eq $shortFile -and $null -eq $shortDir) {
+                    # Windows' own error doesn't say the length is why.
+                    if ($longFile.Length -ge 260) { $lengthNote = "The program's path is " + $longFile.Length + " characters: Windows won't start a program by a path of 260 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    elseif ($longDir.Length -ge 259) { $lengthNote = "The working folder's path is " + $longDir.Length + " characters: Windows won't start a program in a folder of 259 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    throw
+                }
+                if ($null -ne $shortFile) { $psi.FileName = $shortFile }
+                if ($null -ne $shortDir) { $psi.WorkingDirectory = $shortDir }
             }
         }
     } catch {
@@ -1819,6 +1891,7 @@ function Start-PkProcessCore {
         # Windows' reason, without PowerShell's "Exception calling <method>" wrapper.
         $reason = [string]$_
         if ($_.Exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $_.Exception.InnerException) { $reason = $_.Exception.InnerException.Message }
+        if ($lengthNote) { $reason = $reason.TrimEnd('.') + ". " + $lengthNote }
         # The original goes along as the inner exception: the batch reads Windows' error code from it.
         throw [System.Management.Automation.RuntimeException]::new("Start-PkProcess: could not start '" + $FilePath + "'" + $tried + ": " + $reason, $_.Exception)
     }
