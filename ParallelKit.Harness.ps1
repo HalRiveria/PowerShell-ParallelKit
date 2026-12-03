@@ -1119,6 +1119,35 @@ $d = Invoke-PkProcessDispatch -MaxConcurrent 1 -MaxQueueAhead 1 -AbortTimeoutSec
     -JobBuilder { param($g) if ($late.Aborting) { $late.LateBuilds++ }; return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }.GetNewClosure() `
     -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job; if (-not $late.Aborting) { $late.Aborting = $true; Request-PkAbort } }.GetNewClosure()
 Test-Assert ($d.Aborted -and $late.Groups -eq 1 -and $late.LateBuilds -eq 0) ("dispatch: a -JobFinalize that requests an abort gets no more groups from -GroupProvider (asked for " + $late.Groups + " group(s), " + $late.LateBuilds + " built after the abort)")
+# The same for an abort from the callbacks that run while groups are fetched,
+# with room to queue 3 groups ahead: -GroupProvider isn't asked again, and no
+# group asked for after the abort is built. -GroupCompleteCallback and
+# -GroupReleaseCheck run there for groups with no jobs.
+foreach ($fetchCase in 'GroupProvider', 'JobBuilder', 'GroupCompleteCallback', 'GroupReleaseCheck') {
+    Reset-Harness
+    $fetch = @{ Asked = 0; AbortedAt = -1; AskedAfter = 0; LateBuilds = 0; Case = $fetchCase }
+    $fetchAbort = { if ($fetch.AbortedAt -lt 0) { $fetch.AbortedAt = $fetch.Asked; Request-PkAbort } }.GetNewClosure()
+    $fetchParams = @{
+        MaxConcurrent = 1; MaxQueueAhead = 3; AbortTimeoutSeconds = 5
+        GroupProvider = {
+            if ($fetch.Asked -ge 10) { return $null }
+            $fetch.Asked++
+            if ($fetch.AbortedAt -ge 0) { $fetch.AskedAfter++ }
+            if ($fetch.Case -eq 'GroupProvider') { & $fetchAbort }
+            return $fetch.Asked
+        }.GetNewClosure()
+        JobBuilder = {
+            param($g)
+            if ($fetch.AbortedAt -ge 0 -and $g -gt $fetch.AbortedAt) { $fetch.LateBuilds++ }
+            if ($fetch.Case -eq 'JobBuilder') { & $fetchAbort; return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }
+        }.GetNewClosure()
+        JobFinalize = { param($job, $pending) $null = Complete-PkProcess -Job $job }
+    }
+    if ($fetchCase -eq 'GroupCompleteCallback') { $fetchParams.GroupCompleteCallback = { param($g) & $fetchAbort }.GetNewClosure() }
+    if ($fetchCase -eq 'GroupReleaseCheck') { $fetchParams.GroupReleaseCheck = { param($g) & $fetchAbort; return $true }.GetNewClosure() }
+    $d = Invoke-PkProcessDispatch @fetchParams
+    Test-Assert ($d.Aborted -and $fetch.AbortedAt -ge 1 -and $fetch.AskedAfter -eq 0 -and $fetch.LateBuilds -eq 0) ("dispatch: a -" + $fetchCase + " that requests an abort while groups are fetched gets no more groups (asked " + $fetch.AskedAfter + " more time(s) after the abort, " + $fetch.LateBuilds + " built)")
+}
 
 # Your own long step inside Invoke-PkRun has to poll.
 Reset-Harness
