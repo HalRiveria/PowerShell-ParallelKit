@@ -1989,8 +1989,9 @@ function Split-PkTaskkillArgumentList {
 function Stop-PkJobProcess {
     # Kills every running job's program in one Stop-PkProcessTree call (one
     # taskkill at most), then ends each killed program's tree job once more and
-    # warns, with -Why, if Windows won't; then -KillTreeOnExit's leftovers. Used
-    # by the dispatcher's force-stop and Invoke-PkProcessWithTimeout's cleanup.
+    # warns, with -Why, if Windows won't or the program has none; then
+    # -KillTreeOnExit's leftovers. Used by the dispatcher's force-stop and
+    # Invoke-PkProcessWithTimeout's cleanup.
     param([System.Collections.Generic.List[hashtable]]$Jobs, [string]$Why = 'a force-stop')
     $procs = foreach ($job in $Jobs) { if ($job['Proc'] -is [System.Diagnostics.Process]) { $job['Proc'] } }
     $running = @(foreach ($p in $procs) { if ($p.HasExited -eq $false) { $p } })
