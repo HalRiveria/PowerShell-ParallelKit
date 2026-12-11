@@ -139,6 +139,38 @@ Test-Check (@($expected.Keys | Where-Object { $shaByPath[$_] -ne $expected[$_] }
 Test-Check ($out.CrashedCount -eq 0 -and -not $out.Aborted) 'no crashes, not aborted'
 '@ })
 
+# The three short examples under Quick start's "Other kinds of work".
+$tests.Add(@{ Name = 'Quick start: PowerShell code'; Body = @'
+# .invalid never resolves, so that host is the one not answering.
+Set-Content -LiteralPath (Join-Path $Data 'hosts.txt') -Value @('127.0.0.1', 'localhost', 'pk-no-such-host.invalid')
+
+'@ + (Get-Example '$pingParams = @{') + @'
+
+Test-Check ($out.CrashedCount -eq 0 -and -not $out.Aborted) 'no crashes, not aborted'
+Test-Check ($down.Count -eq 1 -and $down[0] -eq 'pk-no-such-host.invalid') "only the .invalid host listed ($($down -join ', '))"
+'@ })
+
+$tests.Add(@{ Name = 'Quick start: work in groups'; Body = @'
+$f1 = New-Item -ItemType Directory -Path (Join-Path $Data 'F1'); 0..1 | ForEach-Object { New-TestPng (Join-Path $f1 "p$_.png") 32 }
+$f2 = New-Item -ItemType Directory -Path (Join-Path $Data 'F2'); New-TestPng (Join-Path $f2 'p0.png') 32
+Set-Content -LiteralPath (Join-Path $f2 'bad.png') -Value 'not a png'
+
+'@ + (Get-Example '$groupParams = @{') + @'
+
+Test-Check (-not $dispatch.Aborted -and $dispatch.JobStarterFailedCount -eq 0) 'not aborted, every job started'
+Test-Check (@($dispatch.GroupResults | Where-Object { $_.Completed }).Count -eq 2) "both folders completed ($(@($dispatch.GroupResults).Count) results)"
+Test-Check (@(Get-ChildItem -Recurse -Filter *.png.jxl -File).Count -eq 3) 'the three good PNGs converted'
+'@ })
+
+$tests.Add(@{ Name = 'Quick start: one program'; Body = @'
+New-TestPng (Join-Path $Data 'scan.png') 32
+
+'@ + (Get-Example '-TimeoutMs 300000') + @'
+
+Test-Check ($r.ExitCode -eq 0) "cjxl exited 0 ($($r.ExitCode))"
+Test-Check (Test-Path -LiteralPath (Join-Path $Data 'scan.jxl')) 'scan.jxl written'
+'@ })
+
 $tests.Add(@{ Name = 'Worker that returns its own error object'; Body = $pngs + @'
 . $Kit
 $global:results = [System.Collections.Generic.List[object]]::new()

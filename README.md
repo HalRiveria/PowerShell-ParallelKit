@@ -53,6 +53,68 @@ foreach ($r in $batch.Results) {
 
 That's all you need for this case. The worker rules, closures and callback details further down don't apply to it: they only matter for running PowerShell code in parallel (`Invoke-PkRunspaceBatch`) or for the group dispatcher. [Run a list of programs](#run-a-list-of-programs) covers the options, and [Process results](#process-results) what comes back.
 
+<details>
+<summary>Other kinds of work: PowerShell code, work in groups, one program</summary>
+
+A program runs as a process of its own, which the kit starts and manages directly. PowerShell code has to run in a runspace instead, so the two have separate functions. Each example below is the short form: its section has the options.
+
+**PowerShell code in parallel** ([Run PowerShell code in parallel](#run-powershell-code-in-parallel)). Here, ping a list of hosts, 8 at a time:
+
+```powershell
+. "$PSScriptRoot\ParallelKit.ps1"
+
+$down = [System.Collections.Generic.List[string]]::new()
+$pingParams = @{
+    MaxConcurrent = 8
+    JobParams     = @(foreach ($h in Get-Content .\hosts.txt) { @{ Name = $h } })
+    WorkerScript  = {
+        param([string]$Name)
+        @{ Name = $Name; Up = [bool](Test-Connection $Name -Count 1 -Quiet -ErrorAction SilentlyContinue) }
+    }
+    ResultHandler = { param($r) if (-not $r.Up) { $down.Add($r.Name) } }.GetNewClosure()
+}
+$out = Invoke-PkRun { Invoke-PkRunspaceBatch @pingParams }
+"Not answering: $($down -join ', ')"
+```
+
+**Work in groups** ([Process dispatch with groups](#process-dispatch-with-groups)). Here, convert each subfolder's PNGs, and say when each folder is done:
+
+```powershell
+. "$PSScriptRoot\ParallelKit.ps1"
+
+$folders = [System.Collections.Generic.Queue[object]]::new()
+foreach ($d in Get-ChildItem -Directory) { $folders.Enqueue($d) }
+$groupParams = @{
+    MaxConcurrent = 6
+    GroupProvider = { if ($folders.Count -eq 0) { return $null }; $folders.Dequeue() }
+    JobBuilder    = {
+        param($folder)
+        foreach ($f in Get-ChildItem -LiteralPath $folder.FullName -Filter *.png -File) {
+            @{ FilePath = 'cjxl.exe'; Arguments = @($f.FullName, "$($f.FullName).jxl") }
+        }
+    }
+    JobFinalize   = {
+        param($job)
+        $r = Complete-PkProcess -Job $job
+        if ($r.ExitCode -ne 0) { Write-Warning ('Failed: ' + $job.Arguments[0]) }
+    }
+    # Also runs for a folder an abort cut short.
+    GroupCompleteCallback = { param($folder) if (-not (Test-PkCancelRequested)) { Write-Host "$($folder.Name): done" } }
+}
+$dispatch = Invoke-PkRun { Invoke-PkProcessDispatch @groupParams }
+```
+
+**One program with a time limit** ([Single processes](#single-processes)). If it runs past 5 minutes, it's killed along with anything it started, and this throws:
+
+```powershell
+. "$PSScriptRoot\ParallelKit.ps1"
+
+$r = Invoke-PkProcessWithTimeout -FilePath 'cjxl.exe' -Arguments @('scan.png', 'scan.jxl') -TimeoutMs 300000
+if ($r.ExitCode -ne 0) { Write-Warning "cjxl failed: $($r.Stderr)" }
+```
+
+</details>
+
 ## Who it's for
 
 Scripts that have to run on Windows PowerShell 5.1, the version built into Windows 10 (1607 and later), Windows 11 and Windows Server 2016 and later. Usually that's because PowerShell 7 isn't installed or isn't allowed on the machines involved, or because the script has to run anywhere without asking anyone to install anything.
