@@ -139,6 +139,45 @@ Test-Check (@($expected.Keys | Where-Object { $shaByPath[$_] -ne $expected[$_] }
 Test-Check ($out.CrashedCount -eq 0 -and -not $out.Aborted) 'no crashes, not aborted'
 '@ })
 
+# The three short examples under Quick start's "Other kinds of work".
+$tests.Add(@{ Name = 'Quick start: PowerShell code'; Body = @'
+# .invalid never resolves, so that host is the one not answering. The blank line must be skipped: as a job, its
+# Test-Connection fails parameter binding and that job returns nothing.
+Set-Content -LiteralPath (Join-Path $Data 'hosts.txt') -Value @('127.0.0.1', '', 'localhost', 'pk-no-such-host.invalid')
+
+'@ + (Get-Example '$pingParams = @{') + @'
+
+Test-Check ($out.CrashedCount -eq 0 -and -not $out.Aborted) 'no crashes, not aborted'
+Test-Check (@($pingParams.JobParams).Count -eq 3) "a job per host, the blank line skipped ($(@($pingParams.JobParams).Count) of 3)"
+Test-Check ($down.Count -eq 1 -and $down[0] -eq 'pk-no-such-host.invalid') "only the .invalid host listed ($($down -join ', '))"
+'@ })
+
+$tests.Add(@{ Name = 'Quick start: work in groups'; Body = @'
+$f1 = New-Item -ItemType Directory -Path (Join-Path $Data 'F1'); 0..1 | ForEach-Object { New-TestPng (Join-Path $f1 "p$_.png") 32 }
+$f2 = New-Item -ItemType Directory -Path (Join-Path $Data 'F2'); New-TestPng (Join-Path $f2 'p0.png') 32
+Set-Content -LiteralPath (Join-Path $f2 'bad.png') -Value 'not a png'
+# Collects the example's warnings: its callbacks find this before the cmdlet.
+$global:warned = [System.Collections.Generic.List[string]]::new()
+function Write-Warning { param([string]$Message) $global:warned.Add($Message) }
+
+'@ + (Get-Example '$groupParams = @{') + @'
+
+Test-Check (@($global:warned | Where-Object { $_ -like 'Failed: *bad.png' }).Count -eq 1 -and $global:warned.Count -eq 1) "one warning, naming bad.png ($($global:warned -join '; '))"
+
+Test-Check (-not $dispatch.Aborted -and $dispatch.JobStarterFailedCount -eq 0) 'not aborted, every job started'
+Test-Check (@($dispatch.GroupResults | Where-Object { $_.Completed }).Count -eq 2) "both folders completed ($(@($dispatch.GroupResults).Count) results)"
+Test-Check (@(Get-ChildItem -Recurse -Filter *.png.jxl -File).Count -eq 3) 'the three good PNGs converted'
+'@ })
+
+$tests.Add(@{ Name = 'Quick start: one program'; Body = @'
+New-TestPng (Join-Path $Data 'scan.png') 32
+
+'@ + (Get-Example '-TimeoutMs 300000') + @'
+
+Test-Check ($r.ExitCode -eq 0) "cjxl exited 0 ($($r.ExitCode))"
+Test-Check (Test-Path -LiteralPath (Join-Path $Data 'scan.jxl')) 'scan.jxl written'
+'@ })
+
 $tests.Add(@{ Name = 'Worker that returns its own error object'; Body = $pngs + @'
 . $Kit
 $global:results = [System.Collections.Generic.List[object]]::new()
@@ -177,25 +216,33 @@ Set-PkMessageHandler $null
 $group = (Get-Example '$dispatchParams = @{').Replace("'D:\Scans'", '$Data')
 $abortAfterFive = '$abortAt = @{ n = 0 }; $dispatchParams.PollCallback = { if (++$abortAt.n -eq 5) { Request-PkAbort } }' + "`r`n"
 $dispatchLine = '$dispatch = Invoke-PkRun'
+# A bad TimeoutSeconds key makes one of folder E's jobs fail to start, through the dispatcher's own start-failure path.
+$failOneStart = '$exampleBuilder = $dispatchParams.JobBuilder; $dispatchParams.JobBuilder = { param($folder) foreach ($j in & $exampleBuilder $folder) { if ($folder.Name -eq ''E'' -and $j.Out -like ''*p1.jxl'') { $j.TimeoutSeconds = ''bad'' }; $j } }' + "`r`n"
 if (-not $group.Contains($dispatchLine)) { throw "README examples check: the group-dispatch example no longer has the line '$dispatchLine', which the abort tests hook into. Update this script." }
 
 $tests.Add(@{ Name = 'Process dispatch with groups'; Body = @'
 $a = New-Item -ItemType Directory -Path (Join-Path $Data 'A'); 0..3 | ForEach-Object { New-TestPng (Join-Path $a "p$_.png") 64 }
+# Left from an earlier run, with no PNG of its own: it mustn't end up in the zip.
+Set-Content -LiteralPath (Join-Path $a 'old.jxl') -Value 'STALE'
 $b = New-Item -ItemType Directory -Path (Join-Path $Data 'B'); 0..2 | ForEach-Object { New-TestPng (Join-Path $b "p$_.png") 64 }
 Set-Content -LiteralPath (Join-Path $b 'bad.png') -Value 'not a png'
 $null = New-Item -ItemType Directory -Path (Join-Path $Data 'C empty')
 $d = New-Item -ItemType Directory -Path (Join-Path $Data 'D [x]'); 0..1 | ForEach-Object { New-TestPng (Join-Path $d "p$_.png") 64 }
+$e = New-Item -ItemType Directory -Path (Join-Path $Data 'E'); 0..2 | ForEach-Object { New-TestPng (Join-Path $e "p$_.png") 64 }
 
-'@ + $group + @'
+'@ + $group.Replace($dispatchLine, $failOneStart + $dispatchLine) + @'
 
 Test-Check (-not $dispatch.Aborted) 'not aborted'
-Test-Check (@($dispatch.GroupResults).Count -eq 4) "a result per folder ($(@($dispatch.GroupResults).Count) of 4)"
+Test-Check (@($dispatch.GroupResults).Count -eq 5) "a result per folder ($(@($dispatch.GroupResults).Count) of 5)"
+Test-Check ($dispatch.JobStarterFailedCount -eq 1) "one job couldn't start ($($dispatch.JobStarterFailedCount))"
+Test-Check (-not (Test-Path -LiteralPath (Join-Path $Data 'E.zip'))) "folder E, with a file that couldn't start, not zipped"
+Test-Check ($left[(Join-Path $Data 'E')] -eq 1) 'E counts one file not converted'
 Test-Check (Test-Path -LiteralPath (Join-Path $Data 'A.zip')) 'folder A zipped'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $Data 'A.zip')); $entries = $zip.Entries.Count; $zip.Dispose()
-Test-Check ($entries -eq 4) "A.zip holds its four .jxl files ($entries)"
+Test-Check ($entries -eq 4) "A.zip holds the four .jxl files this run made, not an older one ($entries)"
 Test-Check (-not (Test-Path -LiteralPath (Join-Path $Data 'B.zip'))) 'folder B, with a bad file, not zipped'
-Test-Check ($failed[(Join-Path $Data 'B')] -eq 1) 'B counts one failure, after its retry'
+Test-Check ($left[(Join-Path $Data 'B')] -eq 1) 'B counts one file not converted, after its retry'
 Test-Check (-not (Test-Path -LiteralPath (Join-Path $Data 'C empty.zip'))) 'the empty folder not zipped'
 Test-Check (Test-Path -LiteralPath (Join-Path $Data 'D [x].zip')) 'a folder with brackets in its name zipped'
 '@ })
@@ -231,8 +278,8 @@ $tests.Add(@{ Name = 'Process dispatch with groups, Ctrl+C that kills running jo
 '@ + $group.Replace($dispatchLine, $abortAfterFive + '$dispatchParams.AbortTimeoutSeconds = 0' + "`r`n" + $dispatchLine) + $abortChecks + @'
 Test-Check ($dispatch.ForceKilledCount -gt 0) "running jobs force-killed ($($dispatch.ForceKilledCount))"
 # A job that finished before the abort replaced its stand-in with real output, which stays.
-$left = @(0..5 | Where-Object { $p = Join-Path $a ("p{0:D2}.jxl" -f $_); (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p -Raw) -match 'STALE' })
-Test-Check ($left.Count -eq 0) "-JobAbortCleanup removed the killed jobs' files ($($left.Count) of 6 stand-ins left)"
+$stale = @(0..5 | Where-Object { $p = Join-Path $a ("p{0:D2}.jxl" -f $_); (Test-Path -LiteralPath $p) -and (Get-Content -LiteralPath $p -Raw) -match 'STALE' })
+Test-Check ($stale.Count -eq 0) "-JobAbortCleanup removed the killed jobs' files ($($stale.Count) of 6 stand-ins left)"
 '@ })
 
 # Behind the README's 5.1 note in "Errors and crashed workers". Not an example.
