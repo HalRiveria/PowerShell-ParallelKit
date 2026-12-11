@@ -141,12 +141,14 @@ Test-Check ($out.CrashedCount -eq 0 -and -not $out.Aborted) 'no crashes, not abo
 
 # The three short examples under Quick start's "Other kinds of work".
 $tests.Add(@{ Name = 'Quick start: PowerShell code'; Body = @'
-# .invalid never resolves, so that host is the one not answering.
-Set-Content -LiteralPath (Join-Path $Data 'hosts.txt') -Value @('127.0.0.1', 'localhost', 'pk-no-such-host.invalid')
+# .invalid never resolves, so that host is the one not answering. The blank line must be skipped: as a job, its
+# Test-Connection fails parameter binding and that job returns nothing.
+Set-Content -LiteralPath (Join-Path $Data 'hosts.txt') -Value @('127.0.0.1', '', 'localhost', 'pk-no-such-host.invalid')
 
 '@ + (Get-Example '$pingParams = @{') + @'
 
 Test-Check ($out.CrashedCount -eq 0 -and -not $out.Aborted) 'no crashes, not aborted'
+Test-Check (@($pingParams.JobParams).Count -eq 3) "a job per host, the blank line skipped ($(@($pingParams.JobParams).Count) of 3)"
 Test-Check ($down.Count -eq 1 -and $down[0] -eq 'pk-no-such-host.invalid') "only the .invalid host listed ($($down -join ', '))"
 '@ })
 
@@ -154,8 +156,13 @@ $tests.Add(@{ Name = 'Quick start: work in groups'; Body = @'
 $f1 = New-Item -ItemType Directory -Path (Join-Path $Data 'F1'); 0..1 | ForEach-Object { New-TestPng (Join-Path $f1 "p$_.png") 32 }
 $f2 = New-Item -ItemType Directory -Path (Join-Path $Data 'F2'); New-TestPng (Join-Path $f2 'p0.png') 32
 Set-Content -LiteralPath (Join-Path $f2 'bad.png') -Value 'not a png'
+# Collects the example's warnings: its callbacks find this before the cmdlet.
+$global:warned = [System.Collections.Generic.List[string]]::new()
+function Write-Warning { param([string]$Message) $global:warned.Add($Message) }
 
 '@ + (Get-Example '$groupParams = @{') + @'
+
+Test-Check (@($global:warned | Where-Object { $_ -like 'Failed: *bad.png' }).Count -eq 1 -and $global:warned.Count -eq 1) "one warning, naming bad.png ($($global:warned -join '; '))"
 
 Test-Check (-not $dispatch.Aborted -and $dispatch.JobStarterFailedCount -eq 0) 'not aborted, every job started'
 Test-Check (@($dispatch.GroupResults | Where-Object { $_.Completed }).Count -eq 2) "both folders completed ($(@($dispatch.GroupResults).Count) results)"

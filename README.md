@@ -66,7 +66,7 @@ A program runs as a process of its own, which the kit starts and manages directl
 $down = [System.Collections.Generic.List[string]]::new()
 $pingParams = @{
     MaxConcurrent = 8
-    JobParams     = @(foreach ($h in Get-Content .\hosts.txt) { @{ Name = $h } })
+    JobParams     = @(foreach ($h in Get-Content .\hosts.txt) { if ($h.Trim()) { @{ Name = $h.Trim() } } })
     WorkerScript  = {
         param([string]$Name)
         @{ Name = $Name; Up = [bool](Test-Connection $Name -Count 1 -Quiet -ErrorAction SilentlyContinue) }
