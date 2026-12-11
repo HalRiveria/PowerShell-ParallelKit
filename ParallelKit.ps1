@@ -2554,7 +2554,9 @@ function Invoke-PkProcessDispatch {
     # .OUTPUTS
     # An object with GroupResults, Aborted, ForceKilledCount and
     # JobStarterFailedCount. Each group result has GroupInfo (the group), Completed
-    # and Aborted.
+    # and Aborted. JobStarterFailedCount is how many job starts failed, retries
+    # included; a job that couldn't start skips JobFinalize and JobAbortCleanup,
+    # and its group still completes without it.
     param(
         [Parameter(Mandatory)]
         [scriptblock]$GroupProvider,

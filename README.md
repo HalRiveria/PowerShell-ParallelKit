@@ -81,6 +81,7 @@ For running PowerShell code in parallel, most of these are fine and some are sim
 - **Workflows (`foreach -parallel`).** Still in 5.1, but they use a restricted version of the language, start slowly, and were dropped from PowerShell 6 and later. Not worth starting anything new on.
 - **`Start-Process` in a loop.** Starts programs without waiting, but can only send their output to files, and the throttling and waiting are up to you. Using `System.Diagnostics.Process` directly gets output into memory, but reading stdout and then stderr the simple way deadlocks once a program fills the pipe you aren't reading. The kit reads both in the background.
 - **`Invoke-Command -AsJob` against localhost.** Needs PowerShell remoting enabled (on by default only on Windows Server), and connecting to your own machine needs an elevated session, all for no gain on one machine.
+- **A .NET library instead of a command-line tool.** If a library does the job (Magick.NET for images, say), calling it inside PowerShell saves starting a program per file and is often the better choice. The process side is for work that's done by a command-line tool: one with no library worth loading, or the tool you already have. A program that crashes takes down only itself, not your script. To call a library in parallel on 5.1 you still need runspaces, which is what `Invoke-PkRunspaceBatch` is for, and the library has to be safe to use from several threads at once: create its objects in each worker rather than sharing one.
 
 </details>
 
@@ -291,16 +292,18 @@ A NUL character in an argument, in a list or a string, is an error for any progr
 </details>
 
 <details>
-<summary>Where programs run and how they're found</summary>
+<summary>Where programs run, how they're found, and their environment variables</summary>
 
 Programs run in your current location (`Get-Location`) unless a command says otherwise, and a relative `WorkingDirectory`, or a `FilePath` with a folder in it like `.\tools\cjxl.exe`, is relative to that location too. Drives PowerShell knows, like `~` or one made with `New-PSDrive`, work in both. A bare name like `cjxl.exe` is found the way Windows finds programs, mostly on `PATH`. Only an `.exe` is found without its extension (Windows doesn't use `PATHEXT` here), so a `.cmd` wrapper such as `npm` has to be written out: `npm.cmd`. A `.bat` or `.cmd` program can't run in a network-share (`\\server\share`) folder: `cmd.exe` falls back to `C:\Windows` there, so give such commands a local `WorkingDirectory`.
+
+Each program gets PowerShell's environment variables as they are when it starts. There's no per-command setting: set `$env:NAME` before the run to give it to every program, or give one command its own through `cmd.exe`, as one string: `@{ FilePath = 'cmd.exe'; Arguments = '/d /s /c "set "NAME=value" && tool.exe input.png"' }`. The quotes around `NAME=value` keep characters like `&` in the value as they are, though `cmd.exe` still expands `%NAME%` there. `$env:` belongs to the whole PowerShell process, workers included, so a change made while the run is going reaches every program started after it, from any worker or dispatcher.
 
 </details>
 
 <details>
 <summary>Defaults, time limits, output caps and input</summary>
 
-`-OnComplete` runs as each command finishes, but only for commands that actually ran. Check `Results` for the ones that couldn't start or were aborted. A progress counter driven from `-OnComplete` won't reach the total if any did, so count from `$batch.Results` afterwards for the final numbers. Defaults: `-MaxConcurrent` 4, `-AbortTimeoutSeconds` 60 (how long Ctrl+C waits for running programs), `-TimeoutSeconds` 0 (no limit).
+`-OnComplete` runs as each command finishes, but only for commands that actually ran. Check `Results` for the ones that couldn't start or were aborted. A progress counter driven from `-OnComplete` won't reach the total if any did, so count from `$batch.Results` afterwards for the final numbers. An exception from `-OnComplete` stops the batch: running programs are killed and the exception is rethrown. Defaults: `-MaxConcurrent` 4, `-AbortTimeoutSeconds` 60 (how long Ctrl+C waits for running programs), `-TimeoutSeconds` 0 (no limit).
 
 `-TimeoutSeconds 600` kills any program still running after 10 minutes. Its result has `TimedOut = $true`, still goes through `-OnComplete`, and the rest of the batch carries on. The default, 0, means no limit. Any programs it started are killed with it. It can be fractional. A command's own `TimeoutSeconds` key overrides this for that command; 0 opts it out of the limit. A bad value there gives that command a `StartError`.
 
@@ -509,7 +512,8 @@ Both were found chasing real, intermittent failures, and neither is in Microsoft
 # One group per subfolder of D:\Scans: convert its PNGs to lossless JPEG XL, then zip each finished folder.
 $folders = [System.Collections.Generic.Queue[object]]::new()
 foreach ($d in Get-ChildItem -LiteralPath 'D:\Scans' -Directory) { $folders.Enqueue($d) }
-$failed = @{}   # folder path -> how many of its files didn't convert
+$left = @{}   # folder path -> how many of its files haven't converted
+$done = @{}   # folder path -> the .jxl files this run wrote
 
 $dispatchParams = @{
     MaxConcurrent = 6
@@ -521,8 +525,10 @@ $dispatchParams = @{
     JobBuilder = {
         param($folder)
         # One job per PNG. A folder's files are listed only when its turn comes.
-        $failed[$folder.FullName] = 0
-        foreach ($f in Get-ChildItem -LiteralPath $folder.FullName -Filter *.png -File) {
+        $pngs = @(Get-ChildItem -LiteralPath $folder.FullName -Filter *.png -File)
+        $left[$folder.FullName] = $pngs.Count
+        $done[$folder.FullName] = [System.Collections.Generic.List[string]]::new()
+        foreach ($f in $pngs) {
             $out = [System.IO.Path]::ChangeExtension($f.FullName, '.jxl')
             @{ FilePath = 'cjxl.exe'; Arguments = @($f.FullName, $out, '-d', '0'); Out = $out; Tries = 1 }
         }
@@ -530,13 +536,12 @@ $dispatchParams = @{
     JobFinalize = {
         param($job, $pending)
         $r = Complete-PkProcess -Job $job
-        if ($r.ExitCode -eq 0) { return }
+        if ($r.ExitCode -eq 0) { $left[$job.Group.FullName]--; $done[$job.Group.FullName].Add($job.Out); return }
         if ($job.Tries -lt 2) {
             # A follow-up job: one more try. It joins the same folder, which isn't complete until it's done.
             $pending.Enqueue(@{ FilePath = $job.FilePath; Arguments = $job.Arguments; Out = $job.Out; Tries = $job.Tries + 1 })
             return
         }
-        $failed[$job.Group.FullName]++
         Write-PkMessage "FAILED: $($job.Out)" -Level Error
     }
     JobAbortCleanup = {
@@ -546,11 +551,12 @@ $dispatchParams = @{
     }
     GroupCompleteCallback = {
         param($folder)
-        # Also runs for a folder an abort cut short: don't zip a partial set.
-        if ((Test-PkCancelRequested) -or $failed[$folder.FullName] -gt 0) { return }
-        $converted = @(Get-ChildItem -LiteralPath $folder.FullName -Filter *.jxl -File)
+        # Also runs for a folder an abort cut short, or with a file that failed or couldn't start: zip only a full set.
+        if ((Test-PkCancelRequested) -or $left[$folder.FullName] -gt 0) { return }
+        # Only what this run wrote, not a .jxl an earlier run left behind.
+        $converted = $done[$folder.FullName]
         if ($converted.Count -gt 0) {
-            Compress-Archive -LiteralPath $converted.FullName -DestinationPath "$($folder.FullName).zip" -Force
+            Compress-Archive -LiteralPath $converted.ToArray() -DestinationPath "$($folder.FullName).zip" -Force
         }
     }
 }
@@ -558,11 +564,11 @@ $dispatch = Invoke-PkRun { Invoke-PkProcessDispatch @dispatchParams }
 
 foreach ($g in $dispatch.GroupResults) {
     if ($g.Aborted) { Write-Warning "$($g.GroupInfo.Name): cut short by Ctrl+C, not zipped" }
-    elseif ($failed[$g.GroupInfo.FullName] -gt 0) { Write-Warning "$($g.GroupInfo.Name): $($failed[$g.GroupInfo.FullName]) file(s) failed, not zipped" }
+    elseif ($left[$g.GroupInfo.FullName] -gt 0) { Write-Warning "$($g.GroupInfo.Name): $($left[$g.GroupInfo.FullName]) file(s) not converted, not zipped" }
 }
 ```
 
-All of these callbacks run on whichever thread called the dispatcher: the main thread normally, or the worker if you call it from inside a runspace job (in which case the worker rules apply to them). The dispatcher returns an object with `GroupResults`, `Aborted`, `ForceKilledCount` and `JobStarterFailedCount`. `GroupResults` holds one object with `GroupInfo`, `Completed` and `Aborted` per group, where `GroupInfo` is the group value.
+All of these callbacks run on whichever thread called the dispatcher: the main thread normally, or the worker if you call it from inside a runspace job (in which case the worker rules apply to them). The dispatcher returns an object with `GroupResults`, `Aborted`, `ForceKilledCount` and `JobStarterFailedCount` (how many job starts failed, retries included). `GroupResults` holds one object with `GroupInfo`, `Completed` and `Aborted` per group, where `GroupInfo` is the group value.
 
 <details>
 <summary>Groups and the group provider</summary>
@@ -585,6 +591,7 @@ All of these callbacks run on whichever thread called the dispatcher: the main t
   - **With your own `-JobPollCompleted`**, none of this applies: `Complete-PkProcess` waits as it does anywhere else.
 - To retry a job or add follow-up work, enqueue job hashtables onto `$pending` inside `-JobFinalize`. They join the same group, and the group isn't complete until they've all finished. A retry can start within milliseconds of the failure, so cap the number of retries, and don't count on the gap for something like a locked file to clear.
 - `-JobAbortCleanup { param($job) }` is called for each job an abort killed or kept from starting, to remove its partial output.
+- **A job that can't start** (a program that isn't found, a bad `TimeoutSeconds` or `KillTreeOnExit` key, a `-JobStarter` that throws) gets neither `-JobFinalize` nor `-JobAbortCleanup`. The dispatcher writes the error as a message and counts it in `JobStarterFailedCount`, and the group carries on without it: once its other jobs are done, it's `Completed` and `-GroupCompleteCallback` runs. To check that every job in a group succeeded, count the successes in `-JobFinalize` against the jobs `-JobBuilder` made, as the example does.
 - `-TimeoutSeconds 600` kills a job's program, and anything it started, if it's still running after 10 minutes. The default, 0, means no limit, and it can be fractional. A job's own `TimeoutSeconds` key overrides it; 0 opts the job out, and a bad value is a failed start. `-MaxOutputChars` and `-InheritStdin` work the same way, with a job's `MaxOutputChars` and `InheritStdin` keys, for the default starter. `-KillTreeOnExit` and a job's `KillTreeOnExit` key work with any starter that sets `.Proc` to a program `Start-PkProcess` started. The default `-JobPollCompleted` does the kill; with your own, `Complete-PkProcess` does, so only if `-JobFinalize` calls it. A job killed for its time limit still goes through `-JobFinalize`, where `$job['TimedOut']` is `$true`, and other jobs carry on. The limit stays in force while an abort waits for running jobs. A retry gets a fresh clock. A job whose `.Proc` isn't a process isn't timed: `-JobPollCompleted` is the place for its limit.
 - The dispatcher keeps its state on the job hashtables. Don't use these names for your own job fields: `GroupKey`, `SlotReleased`, `Proc`, `StdoutTask`, `StderrTask`, `Stopwatch`, `TimeLimit`, `TimedOut`, `KillTree`, `StartFailureReported`, `OutputWait`, `OutputWaitOver`, `OutputWaitMs`. (`Group` is yours if you set it yourself.)
 
@@ -593,7 +600,7 @@ All of these callbacks run on whichever thread called the dispatcher: the main t
 <details>
 <summary>Custom starters, polling and sharing a limit</summary>
 
-- Supply `-JobStarter { param($job) ... }` to start jobs yourself. It must set `$job.Proc` and should return the job. A starter that is just `Start-PkProcess ...` works too: its result is folded into your job. Throw to report a job that couldn't start.
+- Supply `-JobStarter { param($job) ... }` to start jobs yourself. It must set `$job.Proc` and should return the job. A starter that is just `Start-PkProcess ...` works too: its result is folded into your job. Throw to report a job that couldn't start; it then gets no `-JobFinalize` (see "A job that can't start" under "Jobs: finalizing, retries, time limits and reserved names").
 - `-JobPollCompleted { param($job) }` replaces the default "has the process exited" check. Use it for a custom starter whose job isn't a plain process. Only its last output value counts, so a stray value written before the answer doesn't mark the job done.
 - `-PollCallback { param($runningJobs) }` runs on every loop pass, with the jobs currently running. That's about every 50 ms, and can be many times more often when programs finish quickly, so keep it cheap.
 - `-MaxConcurrent` can be a `SemaphoreSlim` shared by several dispatchers that must stay under one combined limit. It works inside workers, so two runspace jobs can each run a dispatcher against one shared budget.
@@ -779,7 +786,7 @@ No. Programs start without a window, in a hidden console of their own, so Ctrl+C
 <details>
 <summary>Can I show progress?</summary>
 
-Yes. `-OnComplete` (batch), `-JobFinalize` and `-PollCallback` (group dispatcher), and `-PollCallback` (runspace jobs) run on the main thread, so `Write-Progress` or anything else works there. What you can't get is a program's output line by line while it runs: it's handed over when the program exits.
+Yes. `-OnComplete` (batch), `-JobFinalize` and `-PollCallback` (group dispatcher), and `-PollCallback` (runspace jobs) run on the main thread, so `Write-Progress` or anything else works there. A dispatcher counter driven from `-JobFinalize` misses jobs that couldn't start (the result's `JobStarterFailedCount` counts those) and jobs an abort killed or kept from starting (each gets `-JobAbortCleanup` instead). What you can't get is a program's output line by line while it runs: it's handed over when the program exits.
 
 </details>
 
