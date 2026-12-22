@@ -1816,12 +1816,14 @@ function Start-PkProcessCore {
                 $longDir = $psi.WorkingDirectory
                 $shortFile = $null
                 $shortDir = $null
-                if ($longFile.Length -ge 260) { $shortFile = [PkChildProcessJob]::GetShortPath($longFile, 260) }
-                if ($longDir.Length -ge 259) { $shortDir = [PkChildProcessJob]::GetShortPath($longDir, 259) }
-                if ($null -eq $shortFile -and $null -eq $shortDir) {
+                $fileTooLong = $false
+                $dirTooLong = $false
+                if ($longFile.Length -ge 260) { $shortFile = [PkChildProcessJob]::GetShortPath($longFile, 260); $fileTooLong = $null -eq $shortFile }
+                if ($longDir.Length -ge 259) { $shortDir = [PkChildProcessJob]::GetShortPath($longDir, 259); $dirTooLong = $null -eq $shortDir }
+                if ($fileTooLong -or $dirTooLong -or ($null -eq $shortFile -and $null -eq $shortDir)) {
                     # Windows' own error doesn't say the length is why.
-                    if ($longFile.Length -ge 260) { $lengthNote = "The program's path is " + $longFile.Length + " characters: Windows won't start a program by a path of 260 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
-                    elseif ($longDir.Length -ge 259) { $lengthNote = "The working folder's path is " + $longDir.Length + " characters: Windows won't start a program in a folder of 259 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    if ($fileTooLong) { $lengthNote = "The program's path is " + $longFile.Length + " characters: Windows won't start a program by a path of 260 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    elseif ($dirTooLong) { $lengthNote = "The working folder's path is " + $longDir.Length + " characters: Windows won't start a program in a folder of 259 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
                     throw
                 }
                 if ($null -ne $shortFile) { $psi.FileName = $shortFile }

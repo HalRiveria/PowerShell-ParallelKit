@@ -6671,6 +6671,7 @@ try {
         @{ Name = 'long through dots, folder'; FilePath = $cmdExe; Arguments = '/d /c cd& exit 7'; WorkingDirectory = $boPad }
         @{ Name = 'long through dots, missing'; FilePath = ($boPad + '\pk-bo-missing.exe'); Arguments = '/d /c exit 7' }
         @{ Name = 'dots, no shorter name'; FilePath = ($boPlain + '\.\pkbocmd.exe'); Arguments = '/d /c exit 7' }
+        @{ Name = 'only the program shortens'; FilePath = ($boPad + '\pk-bo-cmd.exe'); Arguments = '/d /c exit 7'; WorkingDirectory = $boPlain }
     )
     foreach ($boPath in 'job', 'fallback') {
         [PkChildProcessJob]::TestUseProcessStart = ($boPath -eq 'fallback')
@@ -6711,6 +6712,8 @@ try {
         Test-Assert ($null -ne $r.StartError -and $r.StartError -like '*cannot find the file specified*' -and $r.StartError -notlike '*Use a shorter path*' -and $r.StartError -notlike '*too long*') ("one like that that doesn't exist is reported as not found, not as too long, " + $boLabel + " (" + $r.StartError + ")")
         $r = $boRows['dots, no shorter name']
         Test-Assert ($r.StartError -like "*The program's path is * characters: *Use a shorter path.") ("a path whose 8.3 form is still too long fails saying the length is why, " + $boLabel + " (" + $(if ($r.StartError) { $r.StartError } else { "exit " + $r.ExitCode }) + ")")
+        $r = $boRows['only the program shortens']
+        Test-Assert ($r.StartError -like "*The working folder's path is * characters: *Use a shorter path.") ("a working folder that's too long is named as the reason even when the program's path could be shortened, " + $boLabel + " (" + $(if ($r.StartError) { $r.StartError } else { "exit " + $r.ExitCode }) + ")")
 
         # No short name (the file doesn't exist), or the short name fails
         # too (not a program): the error is the first try's, for the path
