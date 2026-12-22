@@ -4191,16 +4191,43 @@ function Get-PkCommandKind {
     # The kit's own: a worker gets only the worker-safe ones, so the rest count
     # as your functions.
     if ($Fn.ModuleName -eq 'ParallelKit') { return 'Function' }
-    # A module function autoloads in a worker only if its module can be found by
-    # name. Cached per session (a lookup is slow on 5.1), keyed by PSModulePath.
-    $key = $env:PSModulePath + '|' + $Fn.ModuleName
+    if (Test-PkModuleFound -Name $Fn.ModuleName) { return 'Other' }
+    return 'UnloadableModuleFunction'
+}
+
+function Test-PkModuleFound {
+    # Whether a worker can load a module by its name, as calling one of its
+    # functions does. Cached per session (a lookup is slow on 5.1), keyed by
+    # PSModulePath.
+    param([string]$Name)
+    $key = $env:PSModulePath + '|' + $Name
     $found = $false
     if (-not [PkState]::ModuleFound.TryGetValue($key, [ref]$found)) {
-        $found = ($null -ne (Get-Module -ListAvailable -Name $Fn.ModuleName -ErrorAction SilentlyContinue | Select-Object -First 1))
+        $found = ($null -ne (Get-Module -ListAvailable -Name $Name -ErrorAction SilentlyContinue | Select-Object -First 1))
         [PkState]::ModuleFound[$key] = $found
     }
-    if ($found) { return 'Other' }
-    return 'UnloadableModuleFunction'
+    return $found
+}
+
+function Get-PkCallerModuleFunction {
+    # The Module\Function names among $Name that are functions of a module loaded
+    # in the caller's session: name -> its Module and Function parts. The rest,
+    # paths like tools\a.exe included, are left out.
+    param(
+        [Parameter(Mandatory)][System.Management.Automation.SessionState]$SessionState,
+        [string[]]$Name
+    )
+    $hits = @{}
+    foreach ($n in $Name) {
+        if ($n -notmatch '^([^\\/:*?\[\]]+)\\([^\\/:*?\[\]]+)$') { continue }
+        $moduleName = $Matches[1]
+        $functionName = $Matches[2]
+        $text = "Get-Module -Name '" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($moduleName) + "'"
+        foreach ($module in $ExecutionContext.InvokeCommand.InvokeScript($SessionState, [scriptblock]::Create($text), @())) {
+            if ($module.ExportedFunctions.ContainsKey($functionName)) { $hits[$n] = @{ Module = $moduleName; Function = $functionName } }
+        }
+    }
+    return $hits
 }
 
 function Get-PkCaseDuplicateJobKey {
@@ -4388,23 +4415,66 @@ function Get-PkUnwrappedExpression {
     }
 }
 
+function Get-PkPassedScriptBlock {
+    # What an argument passes to .NET, if it's a scriptblock or a variable in
+    # $Variables (names assigned one), as text for a message; else $null.
+    param($Ast, [System.Collections.Generic.HashSet[string]]$Variables)
+    $Ast = Get-PkUnwrappedExpression -Ast $Ast
+    if ($Ast -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { return 'a scriptblock' }
+    if ($Ast -is [System.Management.Automation.Language.VariableExpressionAst] -and $Variables.Contains($Ast.VariablePath.UserPath)) {
+        return ("the scriptblock in `$" + $Ast.VariablePath.UserPath)
+    }
+    return $null
+}
+
+function Get-PkNewObjectArgument {
+    # The expressions a New-Object call may pass to a constructor, one per array
+    # element. -Property's value isn't one.
+    param([System.Management.Automation.Language.CommandAst]$Command)
+    $left = [System.Collections.Generic.Stack[object]]::new()
+    $isProperty = $false
+    foreach ($element in ($Command.CommandElements | Select-Object -Skip 1)) {
+        $value = $element
+        if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+            $isProperty = 'Property' -like ($element.ParameterName + '*')
+            if ($null -eq $element.Argument) { continue }
+            $value = $element.Argument
+        }
+        if (-not $isProperty) { $left.Push($value) }
+        $isProperty = $false
+    }
+    while ($left.Count -gt 0) {
+        $ast = Get-PkUnwrappedExpression -Ast $left.Pop()
+        if ($ast -is [System.Management.Automation.Language.ArrayLiteralAst]) { foreach ($item in $ast.Elements) { $left.Push($item) } }
+        elseif ($ast -is [System.Management.Automation.Language.ArrayExpressionAst]) { foreach ($item in $ast.SubExpression.Statements) { $left.Push($item) } }
+        else { $ast }
+    }
+}
+
 function Test-PkWorkerSafety {
     # .SYNOPSIS
     # Checks worker code against the worker rules without running it.
     # .DESCRIPTION
     # Invoke-PkRunspaceBatch runs this check itself; call it directly from your own
     # tests. Each finding has a Rule:
-    #   MissingFunction  the worker calls a function of yours that isn't shared
+    #   MissingFunction  the worker calls a function of yours that isn't shared,
+    #                    or one by its module's name (MyModule\Get-Thing) when a
+    #                    worker can't load that module by name
+    #   SharedFilter     a filter is shared: in a worker it would run once, after
+    #                    its input, instead of once per item
     #   ScriptVariable   a shared function, or a nested block or function in the
     #                    worker, uses $script:
     #   DelegateCast     a scriptblock is cast to a .NET delegate, or passed into
-    #                    a .NET method or constructor that turns it into one
+    #                    a .NET method or constructor (New-Object's included) that
+    #                    turns it into one
     #   UndeclaredVariable  the worker reads a variable it never declares or
     #                    assigns: your script's variables, and what
     #                    .GetNewClosure() captured, don't reach a worker
     # Put "# pk:ignore" on a line to accept a finding there. Commands run through a
     # variable (& $cmd) aren't seen. Variables count as assigned wherever in the
-    # worker that happens, and $global: ones aren't checked.
+    # worker that happens, and $global: ones aren't checked. When the code runs
+    # Import-Module or dot-sources a file, calls to modules' functions aren't
+    # flagged, since it may have loaded them.
     # .PARAMETER WorkerScript
     # The worker scriptblock.
     # .PARAMETER SharedFunctionNames
@@ -4450,19 +4520,31 @@ function Test-PkWorkerSafetyCore {
             $findings.Add([pscustomobject][ordered]@{ Rule = 'MissingFunction'; Where = '-SharedFunctionNames'; Line = 0; Text = ("-SharedFunctionNames lists '" + $n + "', which is not a defined function") })
             continue
         }
-        $targets.Add(@{ Where = ("function " + $n); Ast = $fn.ScriptBlock.Ast; IsWorkerBody = $false })
+        $fnAst = $fn.ScriptBlock.Ast
+        $targets.Add(@{ Where = ("function " + $n); Ast = $fnAst; IsWorkerBody = $false })
+        # Workers get a function's text, not that it's a filter. One with its own
+        # process { } block works as a function too.
+        if ($fnAst -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnAst.IsFilter -and $null -ne $fnAst.Body.ProcessBlock -and $fnAst.Body.ProcessBlock.Unnamed -and $fnAst.Extent.StartScriptPosition.Line -notmatch '#\s*pk:ignore') {
+            $findings.Add([pscustomobject][ordered]@{ Rule = 'SharedFilter'; Where = '-SharedFunctionNames'; Line = $fnAst.Extent.StartLineNumber
+                             Text = ("-SharedFunctionNames lists '" + $n + "', which is a filter: in a worker it would run once, after its input, instead of once per item - write it as a function with a process { } block") })
+        }
     }
 
     # Every command name the code calls, resolved in the caller's session in
     # one lookup rather than one per name.
     $cmdNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # Code that imports a module, or dot-sources a file that may, can call what
+    # that module exports: such calls aren't flagged then.
+    $loadsModules = $false
     foreach ($t in $targets) {
         foreach ($c in $t.Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
             $cmdName = $c.GetCommandName()
             if ($cmdName) { $null = $cmdNames.Add($cmdName) }
+            if ($c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot -or ([string]$cmdName -replace '^.*\\', '') -in @('Import-Module', 'ipmo', 'New-Module', 'nmo')) { $loadsModules = $true }
         }
     }
     $resolvedFns = Get-PkCallerFunction -SessionState $SessionState -Name @($cmdNames) -FollowAlias
+    $moduleFns = Get-PkCallerModuleFunction -SessionState $SessionState -Name @($cmdNames)
     $kindCache = @{}
     foreach ($t in $targets) {
         $ast = $t.Ast
@@ -4471,6 +4553,17 @@ function Test-PkWorkerSafetyCore {
             $cmdName = $c.GetCommandName()
             if (-not $cmdName) { continue }
             if ($c.Extent.StartScriptPosition.Line -match '#\s*pk:ignore') { continue }
+            # MyModule\Get-Thing: sharing Get-Thing doesn't help, since a worker
+            # still looks for the module.
+            $moduleFn = $moduleFns[$cmdName]
+            if ($null -ne $moduleFn) {
+                if ($loadsModules -or (Test-PkModuleFound -Name $moduleFn.Module)) { continue }
+                $remedy = "put the module on `$env:PSModulePath, or list '" + $moduleFn.Function + "' in -SharedFunctionNames and call it without the module's name"
+                if ($listed.Contains($moduleFn.Function)) { $remedy = "call it without the module's name: '" + $moduleFn.Function + "'" }
+                $findings.Add([pscustomobject][ordered]@{ Rule = 'MissingFunction'; Where = $t.Where; Line = $c.Extent.StartLineNumber
+                                 Text = ($t.Where + " (line " + $c.Extent.StartLineNumber + ") calls '" + $cmdName + "', but a worker can't load the module '" + $moduleFn.Module + "' by name - " + $remedy) })
+                continue
+            }
             if (-not $kindCache.ContainsKey($cmdName)) {
                 $fnForKind = $resolvedFns[$cmdName]
                 if ($null -eq $fnForKind) {
@@ -4485,7 +4578,7 @@ function Test-PkWorkerSafetyCore {
             if ($kind -eq 'Function' -and -not $listed.Contains($cmdName)) {
                 $findings.Add([pscustomobject][ordered]@{ Rule = 'MissingFunction'; Where = $t.Where; Line = $c.Extent.StartLineNumber
                                  Text = ($t.Where + " (line " + $c.Extent.StartLineNumber + ") calls '" + $cmdName + "', which is not in -SharedFunctionNames") })
-            } elseif ($kind -eq 'UnloadableModuleFunction' -and -not $listed.Contains($cmdName)) {
+            } elseif ($kind -eq 'UnloadableModuleFunction' -and -not $loadsModules -and -not $listed.Contains($cmdName)) {
                 $findings.Add([pscustomobject][ordered]@{ Rule = 'MissingFunction'; Where = $t.Where; Line = $c.Extent.StartLineNumber
                                  Text = ($t.Where + " (line " + $c.Extent.StartLineNumber + ") calls '" + $cmdName + "', from a module a worker can't load by name (imported by path?) - put the module on `$env:PSModulePath, or list the function in -SharedFunctionNames") })
             }
@@ -4557,16 +4650,26 @@ function Test-PkWorkerSafetyCore {
             if ($memberName -in $storageMethods) { continue }
             $passed = $null
             foreach ($argument in $call.Arguments) {
-                $argument = Get-PkUnwrappedExpression -Ast $argument
-                if ($argument -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $passed = 'a scriptblock' }
-                elseif ($argument -is [System.Management.Automation.Language.VariableExpressionAst] -and $scriptBlockVars.Contains($argument.VariablePath.UserPath)) {
-                    $passed = ("the scriptblock in `$" + $argument.VariablePath.UserPath)
-                }
+                $found = Get-PkPassedScriptBlock -Ast $argument -Variables $scriptBlockVars
+                if ($null -ne $found) { $passed = $found }
             }
             if ($null -eq $passed) { continue }
             if ($call.Extent.StartScriptPosition.Line -match '#\s*pk:ignore') { continue }
             $findings.Add([pscustomobject][ordered]@{ Rule = 'DelegateCast'; Where = $t.Where; Line = $call.Extent.StartLineNumber
                              Text = ($t.Where + " (line " + $call.Extent.StartLineNumber + ") passes " + $passed + " to ." + $memberName + "() - .NET turns it into a delegate, which can hang or crash a worker (add '# pk:ignore' if this method really takes a scriptblock)") })
+        }
+        # New-Object passes its arguments to a constructor, like ::new() above.
+        foreach ($c in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+            if (([string]$c.GetCommandName() -replace '^.*\\', '') -ne 'New-Object') { continue }
+            $passed = $null
+            foreach ($argument in (Get-PkNewObjectArgument -Command $c)) {
+                $found = Get-PkPassedScriptBlock -Ast $argument -Variables $scriptBlockVars
+                if ($null -ne $found) { $passed = $found }
+            }
+            if ($null -eq $passed) { continue }
+            if ($c.Extent.StartScriptPosition.Line -match '#\s*pk:ignore') { continue }
+            $findings.Add([pscustomobject][ordered]@{ Rule = 'DelegateCast'; Where = $t.Where; Line = $c.Extent.StartLineNumber
+                             Text = ($t.Where + " (line " + $c.Extent.StartLineNumber + ") passes " + $passed + " to New-Object - .NET turns it into a delegate, which can hang or crash a worker (add '# pk:ignore' if this type really takes a scriptblock)") })
         }
     }
 
