@@ -1121,6 +1121,7 @@ function Set-PkMessageHandler {
     # Set-PkMessageHandler { param($Message, $Level) Add-Content run.log "$Level $Message" }
     [CmdletBinding()]
     param([scriptblock]$Handler)
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }   # see Start-PkProcess
     # A worker's scriptblock belongs to its runspace: the main thread running
     # it can hang or crash.
     if ($null -ne $global:PkWorkerQueue) {
@@ -1515,6 +1516,7 @@ function ConvertTo-PkArgumentString {
         # $null element into '' before it can be left out.
         [object[]]$Arguments
     )
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }   # see Start-PkProcess
     return (ConvertTo-PkArgumentStringCore -Arguments $Arguments)
 }
 
@@ -1726,6 +1728,11 @@ function Start-PkProcess {
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin
     )
+    # PowerShell skips a throw under SilentlyContinue when no try is up the call
+    # stack, so what the kit refuses would go ahead. Every public function that
+    # can throw does this. Not for the whole module, which would also hide a
+    # caller's Stop from errors in their callbacks.
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }
     # Invoke-PkProcessWithTimeout, Invoke-PkProcessBatch and Invoke-PkProcessDispatch
     # make the same check, naming themselves: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Start-PkProcess: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
@@ -2216,6 +2223,7 @@ function Wait-PkProcess {
         [Parameter(Mandatory)]
         [int]$TimeoutMs
     )
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }   # see Start-PkProcess
     # -1 would wait until the program exits, forever if it never does.
     if ($TimeoutMs -lt 0) { throw ("Wait-PkProcess: -TimeoutMs must be 0 or more (got " + $TimeoutMs + "). It's how long to wait, in milliseconds; 0 just checks.") }
     # A WaitHandle borrows the process handle, as in Wait-PkRunningJob; its own
@@ -2325,6 +2333,7 @@ function Complete-PkProcess {
         [int]$StreamTimeoutMs = 15000,
         [switch]$Dispose
     )
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }   # see Start-PkProcess
     # -1 would wait as long as a leftover child holds the output.
     # Invoke-PkProcessWithTimeout checks it before starting its program.
     if ($StreamTimeoutMs -lt 0) {
@@ -2445,6 +2454,7 @@ function Invoke-PkProcessWithTimeout {
         [switch]$KillTreeOnExit,
         [switch]$IgnoreAbort
     )
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }   # see Start-PkProcess
     # Checked before starting anything: 0 or less would kill the program at once.
     if ($TimeoutMs -lt 1) { throw ("Invoke-PkProcessWithTimeout: -TimeoutMs must be at least 1 (got " + $TimeoutMs + "). It's the program's time limit in milliseconds.") }
     # Complete-PkProcess makes the same check, but only after the program has run.
@@ -2643,6 +2653,10 @@ function Invoke-PkProcessDispatch {
     $pkKillTreeOnExit = $KillTreeOnExit.IsPresent
     Remove-Variable -Name GroupProvider, JobBuilder, JobStarter, JobPollCompleted, JobFinalize, JobAbortCleanup, GroupCompleteCallback, MaxConcurrent, PollCallback, CancelToken, AbortTimeoutSeconds, MaxQueueAhead, GroupReleaseCheck, TimeoutSeconds, StreamTimeoutMs, MaxOutputChars, InheritStdin, KillTreeOnExit -Scope Local
 
+    # See Start-PkProcess. For these checks only: in a worker, callbacks see
+    # this function's variables.
+    $pkPreference = $ErrorActionPreference
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }
     # 0 or less would never start a job (or pull a group) and spin forever.
     if ($pkMaxConcurrent -isnot [System.Threading.SemaphoreSlim]) {
         $pkMaxConcurrentInt = 0
@@ -2667,6 +2681,7 @@ function Invoke-PkProcessDispatch {
     if ($pkMaxOutputChars -lt 0) {
         throw ("Invoke-PkProcessDispatch: -MaxOutputChars must be 0 (no cap) or more (got " + $pkMaxOutputChars + "). It's how many characters of each job's output streams to keep.")
     }
+    $ErrorActionPreference = $pkPreference
 
     if ($null -eq $pkJobStarter) {
         $pkCallerState = $PSCmdlet.SessionState
@@ -3383,6 +3398,10 @@ function Invoke-PkProcessBatch {
     $pkKillTreeOnExit = $KillTreeOnExit.IsPresent
     Remove-Variable -Name Commands, MaxConcurrent, OnComplete, AbortTimeoutSeconds, TimeoutSeconds, OutputEncoding, StreamTimeoutMs, MaxOutputChars, InheritStdin, KillTreeOnExit -Scope Local
 
+    # See Start-PkProcess. For these checks only: in a worker, callbacks see
+    # this function's variables.
+    $pkPreference = $ErrorActionPreference
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }
     # Checked once here, so a bad name fails the call instead of every command.
     $null = Resolve-PkEncoding -Encoding $pkOutputEncoding
     # The same checks as Invoke-PkProcessDispatch's, naming the batch: keep the
@@ -3400,6 +3419,7 @@ function Invoke-PkProcessBatch {
     if ($pkMaxOutputChars -lt 0) {
         throw ("Invoke-PkProcessBatch: -MaxOutputChars must be 0 (no cap) or more (got " + $pkMaxOutputChars + "). It's how many characters of each program's output streams to keep.")
     }
+    $ErrorActionPreference = $pkPreference
 
     $pkResults = [System.Collections.Generic.List[object]]::new()
     $pkState   = @{ Given = $false }
@@ -3773,6 +3793,7 @@ function Invoke-PkRunspaceBatch {
         [string]$AbortWaitMessage,
         [switch]$CheckWorkerSafety
     )
+    if ($ErrorActionPreference -in @('SilentlyContinue', 'Ignore') -and -not $PSBoundParameters.ContainsKey('ErrorAction')) { $ErrorActionPreference = 'Continue' }   # see Start-PkProcess
     # Not passed means on: a switch can't default to on without a lint warning.
     $checkSafety = (-not $PSBoundParameters.ContainsKey('CheckWorkerSafety')) -or $CheckWorkerSafety.IsPresent
 
