@@ -1665,6 +1665,20 @@ function Resolve-PkFileSystemPath {
     return [System.IO.Path]::Combine($Here, $Path)
 }
 
+function ConvertTo-PkPathText {
+    # A FilePath or WorkingDirectory given as a file or folder object -> its
+    # path; anything else as it is. On 5.1 an object from Get-ChildItem,
+    # GetFiles() or .Parent casts to its bare name, so that takes its full path
+    # instead. One made from a relative path ([IO.FileInfo]'a.exe') stays
+    # relative: its FullName is based on the process's working directory.
+    param($Path)
+    if ($Path -isnot [System.IO.FileSystemInfo]) { return $Path }
+    $text = [string]$Path
+    if ($text -match '[\\/:]') { return $text }
+    if ($null -ne $Path.PSObject.Properties['PSPath'] -or $Path.FullName -ne [System.IO.Path]::Combine([Environment]::CurrentDirectory, $text)) { return $Path.FullName }
+    return $text
+}
+
 function Start-PkProcess {
     # .SYNOPSIS
     # Starts one program hidden, with its output captured in the background.
@@ -1678,14 +1692,15 @@ function Start-PkProcess {
     # paths: .\tool.exe and bin\tool.exe are relative to your current location, and
     # drives like Data:\ or ~ work. A bare name (tool.exe) is found the way Windows
     # finds programs, mostly on PATH. Only an .exe is found without its extension:
-    # write a .cmd wrapper out in full (npm.cmd).
+    # write a .cmd wrapper out in full (npm.cmd). A file object (from
+    # Get-ChildItem or Get-Item) is its full path.
     # .PARAMETER Arguments
     # Its command line: one string, passed exactly as written, or a list, each
     # element one argument, quoted for you (see ConvertTo-PkArgumentString).
     # .PARAMETER WorkingDirectory
     # Where to run it. Default: your current location. Read as PowerShell reads
     # paths, so a relative path is relative to your current location, and drives
-    # like Data:\ or ~ work.
+    # like Data:\ or ~ work. A folder object is its full path.
     # .PARAMETER OutputEncoding
     # How to decode its output: a name like 'utf-8', a code page number (65001
     # or '65001'), or a [System.Text.Encoding]. Default: the console's code page.
@@ -1702,10 +1717,11 @@ function Start-PkProcess {
     # program's Process. Read its output from StdoutTask and StderrTask: Proc's
     # own StandardOutput, StandardError and StartInfo are usually not set.
     param(
+        # Not [string], nor -WorkingDirectory: see ConvertTo-PkPathText.
         [Parameter(Mandatory)]
-        [string]$FilePath,
+        $FilePath,
         $Arguments = "",
-        [string]$WorkingDirectory = "",
+        $WorkingDirectory = "",
         $OutputEncoding = $null,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin
@@ -1713,7 +1729,7 @@ function Start-PkProcess {
     # Invoke-PkProcessWithTimeout, Invoke-PkProcessBatch and Invoke-PkProcessDispatch
     # make the same check, naming themselves: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Start-PkProcess: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
-    return (Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState)
+    return (Start-PkProcessCore -FilePath (ConvertTo-PkPathText $FilePath) -Arguments $Arguments -WorkingDirectory (ConvertTo-PkPathText $WorkingDirectory) -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState)
 }
 
 function Start-PkProcessCore {
@@ -2380,7 +2396,7 @@ function Invoke-PkProcessWithTimeout {
     # program started is killed with it. During an abort or cancel it throws
     # without starting the program.
     # .PARAMETER FilePath
-    # The program to run.
+    # The program to run, as for Start-PkProcess.
     # .PARAMETER Arguments
     # Its command line: one string, passed exactly as written, or a list, each
     # element one argument, quoted for you (see ConvertTo-PkArgumentString).
@@ -2414,14 +2430,15 @@ function Invoke-PkProcessWithTimeout {
     # .EXAMPLE
     # $r = Invoke-PkProcessWithTimeout -FilePath git.exe -Arguments 'rev-parse HEAD' -TimeoutMs 10000
     param(
+        # Not [string], nor -WorkingDirectory: see ConvertTo-PkPathText.
         [Parameter(Mandatory)]
-        [string]$FilePath,
+        $FilePath,
         $Arguments = "",
         [int]$TimeoutMs = 60000,
         # The same 15000 default as Complete-PkProcess, Invoke-PkProcessDispatch
         # and Invoke-PkProcessBatch: keep the four in step.
         [int]$StreamTimeoutMs = 15000,
-        [string]$WorkingDirectory = "",
+        $WorkingDirectory = "",
         $OutputEncoding = $null,
         [int]$MaxOutputChars = 0,
         [switch]$InheritStdin,
@@ -2435,10 +2452,11 @@ function Invoke-PkProcessWithTimeout {
     # Start-PkProcess, Invoke-PkProcessBatch and Invoke-PkProcessDispatch make the
     # same check: keep the four in step.
     if ($MaxOutputChars -lt 0) { throw ("Invoke-PkProcessWithTimeout: -MaxOutputChars must be 0 (no cap) or more (got " + $MaxOutputChars + "). It's how many characters of each output stream to keep.") }
+    $FilePath = ConvertTo-PkPathText $FilePath
     # Here as well as in the loop, which only looks after its first wait: a
     # quick program would have run to the end by then.
     if (-not $IgnoreAbort -and ((Test-PkAbortSignal) -or (Test-PkCancelRequested))) { throw ("'" + $FilePath + "' wasn't started because the run is being aborted") }
-    $job = Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState
+    $job = Start-PkProcessCore -FilePath $FilePath -Arguments $Arguments -WorkingDirectory (ConvertTo-PkPathText $WorkingDirectory) -OutputEncoding $OutputEncoding -MaxOutputChars $MaxOutputChars -InheritStdin:$InheritStdin -CallerState $PSCmdlet.SessionState
     $job['KillTree'] = $KillTreeOnExit.IsPresent
     try {
         # Short slices, so an abort or cancel is noticed within a moment.
@@ -2654,7 +2672,7 @@ function Invoke-PkProcessDispatch {
         $pkCallerState = $PSCmdlet.SessionState
         $pkJobStarter = {
             param($pkJob)
-            $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath $pkJob['FilePath'] -Arguments $pkJob['Arguments'] -WorkingDirectory ([string]$pkJob['WorkingDirectory']) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobOutputLimit -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
+            $pkStarted = Start-PkProcessCore -CallerState $pkCallerState -FilePath (ConvertTo-PkPathText $pkJob['FilePath']) -Arguments $pkJob['Arguments'] -WorkingDirectory ([string](ConvertTo-PkPathText $pkJob['WorkingDirectory'])) -OutputEncoding $pkJob['OutputEncoding'] -MaxOutputChars (Get-PkJobOutputLimit -Job $pkJob -DefaultMaxOutputChars $pkMaxOutputChars) -InheritStdin:(Get-PkJobSwitch -Job $pkJob -Key 'InheritStdin' -Default $pkInheritStdin)
             # Start-PkProcessCore's four keys; Invoke-PkProcessBatch's starter
             # copies them too: a new key goes in all three places.
             $pkJob['Proc'] = $pkStarted.Proc; $pkJob['StdoutTask'] = $pkStarted.StdoutTask; $pkJob['StderrTask'] = $pkStarted.StderrTask
@@ -3388,6 +3406,7 @@ function Invoke-PkProcessBatch {
     # these along, public ones included.
     $pkNewBatchResult = ${function:New-PkBatchResult}
     $pkStartProcessCore = ${function:Start-PkProcessCore}
+    $pkConvertToPathText = ${function:ConvertTo-PkPathText}
     $pkGetJobTimeLimit = ${function:Get-PkJobTimeLimit}
     $pkGetJobOutputLimit = ${function:Get-PkJobOutputLimit}
     $pkGetJobSwitch = ${function:Get-PkJobSwitch}
@@ -3406,7 +3425,7 @@ function Invoke-PkProcessBatch {
     $pkReportStartFailure = {
         param($pkCommand, $pkError)
         $pkResults.Add((& $pkNewBatchResult -Command $pkCommand -StartError ([string]$pkError)))
-        $pkFilePath = [string]$pkCommand['FilePath']
+        $pkFilePath = [string](& $pkConvertToPathText $pkCommand['FilePath'])
         $pkCause = & $pkGetStartFailureCause -StartError $pkError
         $pkFailureKey = $pkFilePath + '|' + $pkCause
         if ($pkStartFailures.Contains($pkFailureKey)) {
@@ -3440,7 +3459,7 @@ function Invoke-PkProcessBatch {
                 & $pkReportStartFailure $pkC $_
                 continue
             }
-            $pkJobs.Add(@{ FilePath = $pkC['FilePath']; Arguments = $pkC['Arguments']; WorkingDirectory = [string]$pkC['WorkingDirectory']; OutputEncoding = $pkEncoding; TimeoutSeconds = $pkC['TimeoutSeconds']; MaxOutputChars = $pkCap; InheritStdin = $pkStdin; KillTreeOnExit = $pkKillTree; Command = $pkC })
+            $pkJobs.Add(@{ FilePath = (& $pkConvertToPathText $pkC['FilePath']); Arguments = $pkC['Arguments']; WorkingDirectory = [string](& $pkConvertToPathText $pkC['WorkingDirectory']); OutputEncoding = $pkEncoding; TimeoutSeconds = $pkC['TimeoutSeconds']; MaxOutputChars = $pkCap; InheritStdin = $pkStdin; KillTreeOnExit = $pkKillTree; Command = $pkC })
         }
         return $pkJobs
     }.GetNewClosure()
@@ -3515,7 +3534,7 @@ function Get-PkWorkerSafeFunctionName {
     return @('Write-PkMessage', 'Test-PkAbortSignal', 'Test-PkCancelRequested', 'Initialize-PkChildProcessJob', 'Stop-PkProcessTree', 'Stop-PkProcessTreeCore', 'Split-PkTaskkillArgumentList', 'Stop-PkJobProcess', 'Get-PkProcessDuration', 'Resolve-PkEncoding',
              'Start-PkProcess', 'Wait-PkProcess', 'Wait-PkRunningJob', 'Complete-PkProcess', 'Invoke-PkProcessWithTimeout',
              'Invoke-PkProcessDispatch', 'Invoke-PkProcessDispatchCore', 'Invoke-PkProcessBatch',
-             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'Stop-PkProgramTree', 'Stop-PkFailedStartTree', 'Write-PkKillTreeWarning', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
+             'Register-PkCancellationSource', 'Unregister-PkCancellationSource', 'New-PkBatchResult', 'Get-PkJobOutputLimit', 'Get-PkJobSwitch', 'Stop-PkExitedJobTree', 'Stop-PkProgramTree', 'Stop-PkFailedStartTree', 'Write-PkKillTreeWarning', 'ConvertTo-PkArgumentString', 'Get-PkForceStopReason', 'Resolve-PkFileSystemPath', 'ConvertTo-PkPathText', 'Add-PkDispatchGroupJob', 'Start-PkProcessCore', 'Get-PkJobTimeLimit', 'Stop-PkTimedOutJob', 'Get-PkStartFailureCause', 'Resolve-PkArgumentList', 'Invoke-PkCallback', 'Write-PkCallbackLoopWarning', 'ConvertTo-PkArgumentStringCore')
 }
 
 function Get-PkHandlerParamCount {
