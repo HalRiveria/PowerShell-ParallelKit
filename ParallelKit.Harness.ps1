@@ -6640,9 +6640,18 @@ foreach ($c in 'a', 'b', 'c', 'd', 'e') { $boDir = Join-Path $boDir ([string]$c 
 $boExe = Join-Path $boDir 'pk-bo-cmd.exe'
 $boText = Join-Path $boDir 'pk-bo-text.exe'
 $boMissing = Join-Path $boDir 'pk-bo-missing.exe'
+# The same paths with \..\ and \.\ in them; paths long only because of those
+# ($boPad goes into a folder and back out, five times); and a folder whose names
+# are all short already, so its 8.3 form is no shorter.
+$boDots = $boDir + '\..\' + ('e' * 60) + '\.'
+$boPad = $boRoot + ('\' + ('a' * 60) + '\..') * 5
+$boPlain = $boRoot + '\pkbofold' * 28
 try {
     $null = [System.IO.Directory]::CreateDirectory($boPrefix + $boDir)
     [System.IO.File]::Copy($cmdExe, $boPrefix + $boExe)
+    [System.IO.File]::Copy($cmdExe, (Join-Path $boRoot 'pk-bo-cmd.exe'))
+    $null = [System.IO.Directory]::CreateDirectory($boPrefix + $boPlain)
+    [System.IO.File]::Copy($cmdExe, $boPrefix + $boPlain + '\pkbocmd.exe')
     # Short name or not, Windows can't run this one: not a program.
     [System.IO.File]::WriteAllText($boPrefix + $boText, 'not a program')
     $boShortNames = [bool](@(& $cmdExe /d /c ('dir /x /ad "' + $boRoot + '"')) -match '\sAAAAAA~\d+\s')
@@ -6656,6 +6665,12 @@ try {
         @{ Name = 'missing'; FilePath = $boMissing; Arguments = '/d /c exit 7' }
         @{ Name = 'not a program'; FilePath = $boText; Arguments = '/d /c exit 7' }
         @{ Name = 'missing folder'; FilePath = $cmdExe; Arguments = '/d /c exit 7'; WorkingDirectory = (Join-Path $boDir 'pk-bo-missing') }
+        @{ Name = 'dots, program'; FilePath = ($boDots + '\pk-bo-cmd.exe'); Arguments = $boCommandLine }
+        @{ Name = 'dots, folder'; FilePath = $cmdExe; Arguments = '/d /c cd& exit 7'; WorkingDirectory = $boDots }
+        @{ Name = 'long through dots, program'; FilePath = ($boPad + '\pk-bo-cmd.exe'); Arguments = $boCommandLine }
+        @{ Name = 'long through dots, folder'; FilePath = $cmdExe; Arguments = '/d /c cd& exit 7'; WorkingDirectory = $boPad }
+        @{ Name = 'long through dots, missing'; FilePath = ($boPad + '\pk-bo-missing.exe'); Arguments = '/d /c exit 7' }
+        @{ Name = 'dots, no shorter name'; FilePath = ($boPlain + '\.\pkbocmd.exe'); Arguments = '/d /c exit 7' }
     )
     foreach ($boPath in 'job', 'fallback') {
         [PkChildProcessJob]::TestUseProcessStart = ($boPath -eq 'fallback')
@@ -6676,9 +6691,26 @@ try {
             Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boCd -like '*\EEEEEE~*') ("a working folder past 259 characters is used by its short name, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boCd }) + ")")
             $r = $boRows['both']
             Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and ([string]$r.Stdout).Trim() -ceq $boCd) ("and both at once, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { ([string]$r.Stdout).Trim() }) + ")")
+            $r = $boRows['dots, program']
+            $boLine = ([string]$r.Stdout).Trim()
+            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boLine -match '^"[^"]*\\EEEEEE~\d\\PK-BO-~\d\.EXE" /d /c echo ') ("so does one with \..\ and \.\ in its path, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boLine }) + ")")
+            $r = $boRows['dots, folder']
+            Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and ([string]$r.Stdout).Trim() -ceq $boCd) ("and a working folder with them, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { ([string]$r.Stdout).Trim() }) + ")")
         } else {
             Test-Skip ("a program and a working folder past 260 characters, by their short names, " + $boLabel + ": " + $env:TEMP + "'s volume doesn't make 8.3 short names")
         }
+
+        # Under the limit once \..\ is worked out: the start uses that path,
+        # with or without short names on the volume.
+        $r = $boRows['long through dots, program']
+        $boLine = ([string]$r.Stdout).Trim()
+        Test-Assert ($r.Command['FilePath'].Length -ge 260 -and $null -eq $r.StartError -and $r.ExitCode -eq 7 -and $boLine -like ('"' + $boRoot + '\pk-bo-cmd.exe" /d /c echo *')) ("a program whose path is past 260 characters only through \..\ runs by the path without it, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { $boLine }) + ")")
+        $r = $boRows['long through dots, folder']
+        Test-Assert ($null -eq $r.StartError -and $r.ExitCode -eq 7 -and ([string]$r.Stdout).Trim() -eq $boRoot) ("and a working folder like that, " + $boLabel + " (exit " + $r.ExitCode + ", " + $(if ($r.StartError) { $r.StartError } else { ([string]$r.Stdout).Trim() }) + ")")
+        $r = $boRows['long through dots, missing']
+        Test-Assert ($null -ne $r.StartError -and $r.StartError -like '*cannot find the file specified*' -and $r.StartError -notlike '*Use a shorter path*' -and $r.StartError -notlike '*too long*') ("one like that that doesn't exist is reported as not found, not as too long, " + $boLabel + " (" + $r.StartError + ")")
+        $r = $boRows['dots, no shorter name']
+        Test-Assert ($r.StartError -like "*The program's path is * characters: *Use a shorter path.") ("a path whose 8.3 form is still too long fails saying the length is why, " + $boLabel + " (" + $(if ($r.StartError) { $r.StartError } else { "exit " + $r.ExitCode }) + ")")
 
         # No short name (the file doesn't exist), or the short name fails
         # too (not a program): the error is the first try's, for the path
