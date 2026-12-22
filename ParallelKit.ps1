@@ -2464,7 +2464,7 @@ function Invoke-PkProcessWithTimeout {
         $exited  = $false
         $stopWhy = $null
         while (-not $exited) {
-            $remainingMs = $TimeoutMs - [int]$waited.ElapsedMilliseconds
+            $remainingMs = $TimeoutMs - $waited.ElapsedMilliseconds
             if ($remainingMs -le 0) { $stopWhy = ("did not exit within " + $TimeoutMs + "ms"); break }
             $exited = Wait-PkProcess -Process $job['Proc'] -TimeoutMs ([Math]::Min(200, $remainingMs))
             if (-not $exited -and -not $IgnoreAbort -and ((Test-PkAbortSignal) -or (Test-PkCancelRequested))) { $stopWhy = "was stopped because the run is being aborted"; break }
@@ -2944,8 +2944,10 @@ function Invoke-PkProcessDispatchCore {
             try {
                 # The running job is always the caller's own object; a hashtable
                 # the starter outputs has its fields folded in. A re-queued job
-                # still has its disposed process: cleared first.
-                if ($pkJob['SlotReleased']) {
+                # still has its disposed process: cleared first. SlotReleased is
+                # $true on one, and $false on a clone made in -JobFinalize; only
+                # a job that never started has none.
+                if ($null -ne $pkJob['SlotReleased']) {
                     $pkJob['Proc'] = $null; $pkJob['StdoutTask'] = $null; $pkJob['StderrTask'] = $null; $pkJob['Stopwatch'] = $null
                     $pkJob['OutputWait'] = $null; $pkJob['OutputWaitOver'] = $null; $pkJob['OutputWaitMs'] = $null
                 }
@@ -2965,7 +2967,7 @@ function Invoke-PkProcessDispatchCore {
                 if (-not $pkCbDone) { Write-PkCallbackLoopWarning -PkName '-JobStarter' -PkContext $pkCallbackContext }
                 foreach ($pkItem in @($pkStartedRaw)) {
                     if ($pkItem -isnot [hashtable] -or [object]::ReferenceEquals($pkItem, $pkJob)) { continue }
-                    foreach ($pkItemKey in @($pkItem.Keys)) {
+                    foreach ($pkItemKey in @($pkItem.get_Keys())) {   # not .Keys: that's the entry, if it has one by that name
                         if ($null -eq $pkJob[$pkItemKey]) { $pkJob[$pkItemKey] = $pkItem[$pkItemKey] }
                     }
                 }
@@ -3862,7 +3864,9 @@ function Invoke-PkRunspaceBatch {
             if ($null -ne $caseKeys) {
                 throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " supplies " + $caseKeys + ", which differ only in case. Parameter names don't, so the worker would get only one of them. Keep one. Nothing was started.")
             }
-            foreach ($key in $JobParams[$jobIndex].Keys) {
+            # .get_Keys(), here and below: on a job with an entry named Keys,
+            # .Keys is that entry.
+            foreach ($key in $JobParams[$jobIndex].get_Keys()) {
                 if (-not $declaredParams.Contains([string]$key)) {
                     throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it. Nothing was started.")
                 }
@@ -3870,7 +3874,7 @@ function Invoke-PkRunspaceBatch {
             # -contains, not ContainsKey: case-insensitive like binding, even
             # for a case-sensitive [hashtable]::new() job.
             foreach ($mandatoryParam in $mandatoryParams) {
-                if (@($JobParams[$jobIndex].Keys) -notcontains $mandatoryParam) {
+                if (@($JobParams[$jobIndex].get_Keys()) -notcontains $mandatoryParam) {
                     throw ("Invoke-PkRunspaceBatch: job " + $jobIndex + " doesn't supply '" + $mandatoryParam + "', which -WorkerScript's param() block makes mandatory. Nothing was started.")
                 }
             }
@@ -3978,13 +3982,13 @@ function Invoke-PkRunspaceBatch {
                 }
                 if ($null -eq $nextJob) { $scanExhausted = $true; break }
 
-                foreach ($key in $nextJob.Keys) {
+                foreach ($key in $nextJob.get_Keys()) {
                     if (-not $declaredParams.Contains([string]$key)) {
                         throw ("Invoke-PkRunspaceBatch: a job supplies '" + $key + "', but -WorkerScript's param() block doesn't declare it.")
                     }
                 }
                 foreach ($mandatoryParam in $mandatoryParams) {
-                    if (@($nextJob.Keys) -notcontains $mandatoryParam) {   # case-insensitive, as for -JobParams above
+                    if (@($nextJob.get_Keys()) -notcontains $mandatoryParam) {   # case-insensitive, as for -JobParams above
                         throw ("Invoke-PkRunspaceBatch: a job from -NextJobProvider doesn't supply '" + $mandatoryParam + "', which -WorkerScript's param() block makes mandatory.")
                     }
                 }
@@ -3994,10 +3998,10 @@ function Invoke-PkRunspaceBatch {
                 }
 
                 $jobValues = @{}
-                foreach ($key in $nextJob.Keys) { $jobValues[$key] = $nextJob[$key] }
+                foreach ($key in $nextJob.get_Keys()) { $jobValues[$key] = $nextJob[$key] }
                 # $jobValues is case-insensitive: fewer keys means a
                 # case-sensitive job had two differing only in case.
-                if ($jobValues.Count -ne $nextJob.Count) {
+                if ($jobValues.get_Count() -ne $nextJob.get_Count()) {
                     throw ("Invoke-PkRunspaceBatch: a job from -NextJobProvider supplies " + (Get-PkCaseDuplicateJobKey -Job $nextJob) + ", which differ only in case. Parameter names don't, so the worker would get only one of them. Keep one.")
                 }
                 # And read here, not on the job, so a case-sensitive job's
@@ -4098,7 +4102,9 @@ function Invoke-PkRunspaceBatch {
         if ($null -ne $messageQueue) { try { Receive-PkWorkerMessage -Queue $messageQueue } catch { } }   # last messages are best effort; the exception in flight, if any, is the one to surface
         if ($null -ne $ownCts) {
             Unregister-PkCancellationSource -Cts $ownCts
-            $ownCts.Dispose()
+            # An abandoned worker may still read its token's WaitHandle, which
+            # fails on a disposed source: that one is left to the GC.
+            if (-not $stillRunning) { $ownCts.Dispose() }
         }
         if ($registeredCallerCts) { Unregister-PkCancellationSource -Cts $Cts }
     }
@@ -4181,7 +4187,7 @@ function Get-PkCaseDuplicateJobKey {
     # collapse into one in the worker's case-insensitive copy.
     param([Parameter(Mandatory)][hashtable]$Job)
     $seen = @{}
-    foreach ($key in $Job.Keys) {
+    foreach ($key in $Job.get_Keys()) {   # not .Keys: see Invoke-PkRunspaceBatch
         $name = [string]$key
         if ($seen.ContainsKey($name)) { return ("'" + $seen[$name] + "' and '" + $name + "'") }
         $seen[$name] = $name
@@ -4194,7 +4200,7 @@ function Get-PkScriptBlockJobKey {
     # $null. Run in a worker, a scriptblock executes against the main thread's
     # session state, which can corrupt it or hang.
     param([Parameter(Mandatory)][hashtable]$Job)
-    foreach ($key in $Job.Keys) {
+    foreach ($key in $Job.get_Keys()) {   # not .Keys: see Invoke-PkRunspaceBatch
         if (Test-PkHoldsScriptBlock -Value $Job[$key] -Depth 3) { return [string]$key }
     }
     return $null
@@ -4209,7 +4215,8 @@ function Test-PkHoldsScriptBlock {
     if ($Depth -le 0) { return $false }
     $type = $Value.GetType()
     if ($Value -is [System.Collections.IDictionary]) {
-        $items = $Value.Values
+        # Not .Values: that's the entry, if it has one by that name.
+        try { $items = $Value.get_Values() } catch { return $false }   # a dictionary type that hides Values can't be walked
     } elseif ($Value -is [System.Collections.IList]) {
         $items = $Value
     } elseif ($type.FullName -eq 'System.Management.Automation.PSCustomObject') {
