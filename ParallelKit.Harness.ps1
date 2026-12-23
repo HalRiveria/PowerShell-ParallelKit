@@ -856,6 +856,70 @@ $out = Invoke-PkRunspaceBatch -WorkerScript { param($Path) return (Get-FileHash 
     -JobParams (New-JobList -Jobs @(@{ Path = $cmdExe })) -MaxConcurrent 1 -ResultHandler { param($r) $results.Add($r) }.GetNewClosure()
 Test-Assert ($out.CrashedCount -eq 0 -and $results.Count -eq 1 -and $results[0] -eq (Get-FileHash -LiteralPath $cmdExe -Algorithm SHA256).Hash) "a function from a module (Get-FileHash) needn't be shared, and autoloads in the worker"
 
+# New-Object passes a scriptblock to a constructor, as ::new() does.
+$noSeen = [ordered]@{
+    'written in the call' = { param($Id) $z = New-Object System.Lazy[object] ({ 1 }) }
+    'in a variable'       = { param($Id) $sb = { 1 }; $z = New-Object -TypeName 'System.Lazy[object]' -ArgumentList $sb }
+    'in a list'           = { param($Id) $z = Microsoft.PowerShell.Utility\New-Object System.Lazy[object] -Arg:@({ 1 }, $true) }
+}
+$noMissed = @(foreach ($k in $noSeen.Keys) { if (((Test-PkWorkerSafety -WorkerScript $noSeen[$k]) | ForEach-Object { $_.Rule }) -ne 'DelegateCast') { $k } })
+$f = Test-PkWorkerSafety -WorkerScript {
+    param($Id)
+    $sb = { 1 }
+    $a = New-Object System.Collections.ArrayList; $null = $a.Add($sb)
+    $b = New-Object psobject -Property @{ Run = $sb }
+    $c = New-Object System.Lazy[object] ({ 1 })   # pk:ignore
+}
+Test-Assert ($noMissed.Count -eq 0 -and $f.Count -eq 0) ("a scriptblock passed to New-Object is flagged, but not one in -Property or behind pk:ignore (missed: " + ($noMissed -join ', ') + "; flagged: " + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+
+# Module\Function: a worker loads the module by that name, so one imported by
+# path fails there even with the function shared.
+$mqDir = Join-Path $env:TEMP ("pk-harness-mq-" + $PID)
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $mqDir 'path\PkHarnessByPath'), (Join-Path $mqDir 'named\PkHarnessByName')
+$mqPath = Join-Path $mqDir 'path\PkHarnessByPath\PkHarnessByPath.psm1'
+[System.IO.File]::WriteAllText($mqPath, 'function Get-HarnessByPath { "by path" }')
+[System.IO.File]::WriteAllText((Join-Path $mqDir 'named\PkHarnessByName\PkHarnessByName.psm1'), 'function Get-HarnessByName { "by name" }')
+$mqOldPath = $env:PSModulePath
+try {
+    $env:PSModulePath = (Join-Path $mqDir 'named') + ';' + $env:PSModulePath
+    Import-Module $mqPath
+    Import-Module PkHarnessByName
+    $f = Test-PkWorkerSafety -WorkerScript { param($Id) PkHarnessByPath\Get-HarnessByPath }
+    Test-Assert ($f.Count -eq 1 -and $f[0].Rule -eq 'MissingFunction' -and $f[0].Text -like "*'PkHarnessByPath\Get-HarnessByPath'*list 'Get-HarnessByPath' in -SharedFunctionNames*") ("a call by the name of a module a worker can't load is flagged (" + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+    $f = Test-PkWorkerSafety -WorkerScript { param($Id) PkHarnessByPath\Get-HarnessByPath } -SharedFunctionNames Get-HarnessByPath
+    Test-Assert ($f.Count -eq 1 -and $f[0].Text -like "*call it without the module's name: 'Get-HarnessByPath'") ("with the function shared too, and says to drop the module's name (" + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+    if (-not $AsModule) {
+        $f = @(foreach ($worker in { param($Id) ParallelKit\Test-PkCancelRequested }, { param($Id) ParallelKit\Invoke-PkRun { 1 } }) { Test-PkWorkerSafety -WorkerScript $worker | ForEach-Object { $_ } })
+        Test-Assert (@($f | Where-Object { $_.Rule -eq 'MissingFunction' }).Count -eq 2) ("so is one by the kit's own name (" + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+    }
+    $f = Test-PkWorkerSafety -WorkerScript {
+        param($Id)
+        PkHarnessByName\Get-HarnessByName; Microsoft.PowerShell.Utility\Get-FileHash $Id; tools\pk-harness-none.exe
+        PkHarnessByPath\Get-HarnessByPath   # pk:ignore
+    }
+    Test-Assert ($f.Count -eq 0) ("a module a worker can load, a relative path and pk:ignore aren't flagged (" + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+    # A worker that imports the module itself, called both ways, runs.
+    $mqGot = [System.Collections.Generic.List[object]]::new(); $mqError = $null
+    try {
+        $mqOut = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Path = $mqPath }) -WorkerScript { param($Path) Import-Module $Path; (PkHarnessByPath\Get-HarnessByPath) + ', ' + (Get-HarnessByPath) } -ResultHandler { param($r) $mqGot.Add($r) }.GetNewClosure()
+        $mqError = @($mqOut.Errors) + @($mqOut.Crashed) | ForEach-Object { [string]$_.Error }
+    } catch { $mqError = [string]$_ }
+    Test-Assert ($mqGot.Count -eq 1 -and $mqGot[0] -eq 'by path, by path') ("a worker that imports a module by path itself can call its functions, with the module's name or without (" + ($mqGot -join '; ') + $mqError + ")")
+} finally {
+    $env:PSModulePath = $mqOldPath
+    Remove-Module PkHarnessByPath, PkHarnessByName -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $mqDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# A worker gets a function's text, so a filter would run as a function there.
+filter Get-HarnessFilter { $_ * 2 }
+filter Get-HarnessFilterBlock { process { $_ * 2 } }
+$f = Test-PkWorkerSafety -WorkerScript { param($Id) 1, 2 | Get-HarnessFilter } -SharedFunctionNames Get-HarnessFilter
+Test-Assert ($f.Count -eq 1 -and $f[0].Rule -eq 'SharedFilter' -and $f[0].Text -like "*'Get-HarnessFilter'*process { } block*") ("a filter in -SharedFunctionNames is refused (" + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+$fiGot = [System.Collections.Generic.List[object]]::new()
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }) -SharedFunctionNames Get-HarnessFilterBlock -WorkerScript { param($Id) (1, 2, 3 | Get-HarnessFilterBlock) -join ',' } -ResultHandler { param($r) $fiGot.Add($r) }.GetNewClosure()
+Test-Assert ($fiGot.Count -eq 1 -and $fiGot[0] -eq '2,4,6') ("but one with its own process { } block works in a worker (" + ($fiGot -join '; ') + ")")
+
 # A scriptblock passed as a job value runs against the main thread's session
 # state - refused at launch, with the pass-as-text workaround.
 $mainThreadBlock = { param($x) $x * 2 }
