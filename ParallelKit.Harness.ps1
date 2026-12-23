@@ -861,6 +861,7 @@ $noSeen = [ordered]@{
     'written in the call' = { param($Id) $z = New-Object System.Lazy[object] ({ 1 }) }
     'in a variable'       = { param($Id) $sb = { 1 }; $z = New-Object -TypeName 'System.Lazy[object]' -ArgumentList $sb }
     'in a list'           = { param($Id) $z = Microsoft.PowerShell.Utility\New-Object System.Lazy[object] -Arg:@({ 1 }, $true) }
+    'in a list in @()'    = { param($Id) $z = New-Object System.Lazy[object] @(@({ 1 }, $true)) }
 }
 $noMissed = @(foreach ($k in $noSeen.Keys) { if (((Test-PkWorkerSafety -WorkerScript $noSeen[$k]) | ForEach-Object { $_.Rule }) -ne 'DelegateCast') { $k } })
 $f = Test-PkWorkerSafety -WorkerScript {
@@ -869,8 +870,10 @@ $f = Test-PkWorkerSafety -WorkerScript {
     $a = New-Object System.Collections.ArrayList; $null = $a.Add($sb)
     $b = New-Object psobject -Property @{ Run = $sb }
     $c = New-Object System.Lazy[object] ({ 1 })   # pk:ignore
+    $d = New-Object System.Collections.Generic.List[object] (,@($sb))
+    $e = New-Object -TypeName System.Collections.ArrayList -ArgumentList (,@({ 1 }, { 2 }))
 }
-Test-Assert ($noMissed.Count -eq 0 -and $f.Count -eq 0) ("a scriptblock passed to New-Object is flagged, but not one in -Property or behind pk:ignore (missed: " + ($noMissed -join ', ') + "; flagged: " + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
+Test-Assert ($noMissed.Count -eq 0 -and $f.Count -eq 0) ("a scriptblock passed to New-Object is flagged, but not one in -Property, in a list passed as one argument or behind pk:ignore (missed: " + ($noMissed -join ', ') + "; flagged: " + (@($f | ForEach-Object { $_.Text }) -join '; ') + ")")
 
 # Module\Function: a worker loads the module by that name, so one imported by
 # path fails there even with the function shared.
@@ -2579,6 +2582,14 @@ try {
     # FullName is relative to the process's working directory.
     $foMade = try { (Invoke-PkProcessWithTimeout -FilePath ([System.IO.FileInfo]'cmd.exe') -Arguments '/d /c cd' -WorkingDirectory ([System.IO.DirectoryInfo]'sub')).Stdout.Trim() } catch { [string]$_ }
     Test-Assert ($foMade -ieq (Join-Path $here 'sub')) ("an object made from a bare name is still looked up on PATH or in the current location (" + $foMade + ")")
+    # Its dots too, though FullName has them worked out. '..' only shows the
+    # difference while the two locations have different parents.
+    $foDots = @(foreach ($dots in '.', '..', 'sub\..', 'sub.') {
+        $asText = try { (Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/d /c cd' -WorkingDirectory $dots).Stdout.Trim() } catch { [string]$_ }
+        $asObject = try { (Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/d /c cd' -WorkingDirectory ([System.IO.DirectoryInfo]$dots)).Stdout.Trim() } catch { [string]$_ }
+        if ($asObject -ine $asText) { $dots + ' is ' + $asObject + ', not ' + $asText }
+    })
+    Test-Assert ($foDots.Count -eq 0 -and [Environment]::CurrentDirectory -ine $here) ("a folder object made from '.' or '..' is relative to the current location too (" + ($foDots -join '; ') + ")")
     # Repeats of a start failure are counted per program, so two missing ones of
     # the same name are two failures, each named by its path.
     Reset-Harness

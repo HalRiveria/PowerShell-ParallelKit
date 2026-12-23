@@ -1677,7 +1677,7 @@ function ConvertTo-PkPathText {
     if ($Path -isnot [System.IO.FileSystemInfo]) { return $Path }
     $text = [string]$Path
     if ($text -match '[\\/:]') { return $text }
-    if ($null -ne $Path.PSObject.Properties['PSPath'] -or $Path.FullName -ne [System.IO.Path]::Combine([Environment]::CurrentDirectory, $text)) { return $Path.FullName }
+    if ($null -ne $Path.PSObject.Properties['PSPath'] -or $Path.FullName -ne [System.IO.Path]::GetFullPath($text)) { return $Path.FullName }
     return $text
 }
 
@@ -4428,10 +4428,10 @@ function Get-PkPassedScriptBlock {
 }
 
 function Get-PkNewObjectArgument {
-    # The expressions a New-Object call may pass to a constructor, one per array
-    # element. -Property's value isn't one.
+    # The expressions a New-Object call may pass to a constructor, one per
+    # element of its argument list. An element that's a list itself isn't
+    # opened: the constructor gets it whole. -Property's value isn't one.
     param([System.Management.Automation.Language.CommandAst]$Command)
-    $left = [System.Collections.Generic.Stack[object]]::new()
     $isProperty = $false
     foreach ($element in ($Command.CommandElements | Select-Object -Skip 1)) {
         $value = $element
@@ -4440,14 +4440,16 @@ function Get-PkNewObjectArgument {
             if ($null -eq $element.Argument) { continue }
             $value = $element.Argument
         }
-        if (-not $isProperty) { $left.Push($value) }
-        $isProperty = $false
-    }
-    while ($left.Count -gt 0) {
-        $ast = Get-PkUnwrappedExpression -Ast $left.Pop()
-        if ($ast -is [System.Management.Automation.Language.ArrayLiteralAst]) { foreach ($item in $ast.Elements) { $left.Push($item) } }
-        elseif ($ast -is [System.Management.Automation.Language.ArrayExpressionAst]) { foreach ($item in $ast.SubExpression.Statements) { $left.Push($item) } }
-        else { $ast }
+        if ($isProperty) { $isProperty = $false; continue }
+        # @(a, b), @(a; b) and @(@(a, b)) are all the list a, b.
+        $left = [System.Collections.Generic.Stack[object]]::new()
+        $left.Push($value)
+        while ($left.Count -gt 0) {
+            $ast = Get-PkUnwrappedExpression -Ast $left.Pop()
+            if ($ast -is [System.Management.Automation.Language.ArrayExpressionAst]) { foreach ($item in $ast.SubExpression.Statements) { $left.Push($item) } }
+            elseif ($ast -is [System.Management.Automation.Language.ArrayLiteralAst]) { $ast.Elements }
+            else { $ast }
+        }
     }
 }
 
