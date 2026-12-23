@@ -2385,6 +2385,68 @@ try {
 
     $explicit = Invoke-PkProcessWithTimeout -FilePath $cmdExe -Arguments '/c cd' -WorkingDirectory $env:SystemRoot
     Test-Assert ($explicit.Stdout.Trim() -ieq $env:SystemRoot) "an explicit WorkingDirectory still wins over the current location"
+
+    # File and folder objects: on 5.1, one from Get-ChildItem casts to its bare
+    # name. The current location has a folder and a program of the same names,
+    # which must not be the ones used.
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $here 'sub\pk-fo'), (Join-Path $here 'pk-fo')
+    foreach ($foDir in (Join-Path $here 'sub'), $here) { [System.IO.File]::WriteAllText((Join-Path $foDir 'pk-fo.cmd'), "@echo %~dp0 in %CD%`r`n") }
+    $foFolder = @(Get-ChildItem -LiteralPath (Join-Path $here 'sub') -Directory)[0]
+    $foTool = @(Get-ChildItem -LiteralPath (Join-Path $here 'sub') -Filter 'pk-fo.cmd')[0]
+    $foWant = (Join-Path $here 'sub') + '\ in ' + (Join-Path $here 'sub\pk-fo')
+    $foGot = [ordered]@{}
+    $foGot['Invoke-PkProcessWithTimeout'] = try { (Invoke-PkProcessWithTimeout -FilePath $foTool -WorkingDirectory $foFolder).Stdout } catch { [string]$_ }
+    $foGot['Start-PkProcess'] = try {
+        $started = Start-PkProcess -FilePath $foTool -WorkingDirectory $foFolder
+        $null = Wait-PkProcess -Process $started['Proc'] -TimeoutMs 10000
+        (Complete-PkProcess -Job $started -Dispose).Stdout
+    } catch { [string]$_ }
+    $r = (Invoke-PkProcessBatch -Commands @(@{ FilePath = $foTool; WorkingDirectory = $foFolder })).Results[0]
+    $foGot['Invoke-PkProcessBatch'] = [string]$r.Stdout + [string]$r.StartError
+    $foOut = @{ Text = 'no result' }
+    $feed = @{ Given = $false }
+    $null = Invoke-PkProcessDispatch -MaxConcurrent 1 `
+        -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure() `
+        -JobBuilder { param($g) return @(@{ FilePath = $foTool; WorkingDirectory = $foFolder }) }.GetNewClosure() `
+        -JobFinalize { param($job, $pending) $foOut.Text = (Complete-PkProcess -Job $job).Stdout }.GetNewClosure()
+    $foGot['Invoke-PkProcessDispatch'] = $foOut.Text
+    $foWorker = [System.Collections.Generic.List[object]]::new()
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Tool = $foTool; Folder = $foFolder }) -ResultHandler { param($r) $foWorker.Add($r) }.GetNewClosure() -WorkerScript {
+        param($Tool, $Folder)
+        $b = (Invoke-PkProcessBatch -Commands @(@{ FilePath = $Tool; WorkingDirectory = $Folder })).Results[0]
+        return ((Invoke-PkProcessWithTimeout -FilePath $Tool -WorkingDirectory $Folder).Stdout.Trim() + '|' + ([string]$b.Stdout + [string]$b.StartError).Trim())
+    }
+    $foGot['a worker'] = $(if ($foWorker.Count -eq 1 -and $foWorker[0] -ieq ($foWant + '|' + $foWant)) { $foWant } else { $foWorker -join '; ' })
+    $foWrong = @($foGot.Keys | Where-Object { ([string]$foGot[$_]).Trim() -ine $foWant })
+    Test-Assert ($foWrong.Count -eq 0) ("a FilePath and WorkingDirectory from Get-ChildItem are their full paths (wrong: " + ((@($foWrong | ForEach-Object { $_ + '=' + ([string]$foGot[$_]).Trim() })) -join ', ') + ")")
+    # .Parent and GetFiles() give objects like that too, without the properties
+    # Get-ChildItem adds.
+    $foPlain = try { (Invoke-PkProcessWithTimeout -FilePath ([System.IO.DirectoryInfo](Join-Path $here 'sub')).GetFiles('pk-fo.cmd')[0] -WorkingDirectory (Get-Item -LiteralPath (Join-Path $here 'sub\pk-fo\..\pk-fo')).Parent).Stdout.Trim() } catch { [string]$_ }
+    Test-Assert ($foPlain -ieq ((Join-Path $here 'sub') + '\ in ' + (Join-Path $here 'sub'))) ("so are ones from GetFiles() and .Parent (" + $foPlain + ")")
+    # An object made from a relative path keeps the meaning of that path: its
+    # FullName is relative to the process's working directory.
+    $foMade = try { (Invoke-PkProcessWithTimeout -FilePath ([System.IO.FileInfo]'cmd.exe') -Arguments '/d /c cd' -WorkingDirectory ([System.IO.DirectoryInfo]'sub')).Stdout.Trim() } catch { [string]$_ }
+    Test-Assert ($foMade -ieq (Join-Path $here 'sub')) ("an object made from a bare name is still looked up on PATH or in the current location (" + $foMade + ")")
+    # Repeats of a start failure are counted per program, so two missing ones of
+    # the same name are two failures, each named by its path.
+    Reset-Harness
+    $foGone = @(foreach ($n in 'gone1', 'gone2') {
+        $foDir = Join-Path $here $n
+        $null = New-Item -ItemType Directory -Force -Path $foDir
+        [System.IO.File]::WriteAllText((Join-Path $foDir 'pk-fo-gone.exe'), '')
+        Get-ChildItem -LiteralPath $foDir
+        [System.IO.File]::Delete((Join-Path $foDir 'pk-fo-gone.exe'))
+    })
+    $null = Invoke-PkProcessBatch -Commands @($foGone | ForEach-Object { @{ FilePath = $_ } })
+    $foSaid = @($script:messages | Where-Object { $_.Message -like "*a command couldn't start*" } | ForEach-Object { $_.Message })
+    Test-Assert ($foSaid.Count -eq 2 -and @($foSaid | Where-Object { $_ -like ("*'" + $here + "\gone?\pk-fo-gone.exe'*") }).Count -eq 2) ("two missing programs of the same name are reported apart (" + ($foSaid -join ' / ') + ")")
+    # Not a path: refused before anything starts.
+    $foBad = @(foreach ($bad in @(@{ V = @('a.exe', 'b.exe') }, @{ V = '' }, @{ V = $null })) {
+        foreach ($entry in 'Start-PkProcess', 'Invoke-PkProcessWithTimeout') {
+            try { $null = & $entry -FilePath $bad.V; $entry + ' took ' + ($bad.V -join '+') } catch { if ([string]$_ -notlike "*parameter 'FilePath'*") { $entry + ': ' + $_ } }
+        }
+    })
+    Test-Assert ($foBad.Count -eq 0) ("a list, an empty string or $null as FilePath is an error naming FilePath (not: " + ($foBad -join '; ') + ")")
 } finally {
     Pop-Location
     Remove-Item -LiteralPath $here, $gone -Recurse -Force -ErrorAction SilentlyContinue
@@ -4204,7 +4266,7 @@ function Get-HarnessUnguardedCallbacks {
     # variables listed hold the kit's own helpers, not callbacks; a new helper
     # goes on the list. Returns @{ Calls; Problems }.
     param([string]$Source)
-    $internal = @('$pkNewBatchResult', '$pkGetStartFailureCause', '$pkGetJobTimeLimit', '$pkGetJobOutputLimit', '$pkGetJobSwitch', '$pkStopExitedJobTree', '$pkReportStartFailure', '$pkStartProcessCore', '$pkWriteCallbackLoopWarning', '$pkWriteMessage', '$pkCompleteProcess')
+    $internal = @('$pkNewBatchResult', '$pkGetStartFailureCause', '$pkGetJobTimeLimit', '$pkGetJobOutputLimit', '$pkGetJobSwitch', '$pkStopExitedJobTree', '$pkReportStartFailure', '$pkStartProcessCore', '$pkConvertToPathText', '$pkWriteCallbackLoopWarning', '$pkWriteMessage', '$pkCompleteProcess')
     $problems = [System.Collections.Generic.List[string]]::new()
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$errors)
