@@ -983,6 +983,49 @@ $d = Invoke-HarnessOneGroupDispatch -Done $done -JobStarter $null -JobFinalize {
 }.GetNewClosure()
 Test-Assert ($done.Jobs -eq 1 -and $done.Groups -eq 1 -and -not $d.Aborted) "a retry job enqueued without its GroupKey is still credited to the right group"
 
+# A retry made with $job.Clone() has a copy of the first try's state: its
+# program, already disposed, and how long its output was waited for. The token
+# ends a dispatcher that waits on the old program.
+Reset-Harness
+$done = @{ Groups = 0; Jobs = 0 }
+$cloneCts = [System.Threading.CancellationTokenSource]::new(10000)
+$feed = @{ Given = $false }
+$d = Invoke-PkProcessDispatch -MaxConcurrent 1 -AbortTimeoutSeconds 0 -CancelToken $cloneCts.Token `
+    -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure() `
+    -JobBuilder { param($g) return @(@{ FilePath = $cmdExe; Arguments = '/c exit 0' }) }.GetNewClosure() `
+    -GroupCompleteCallback { param($g) $done.Groups++ }.GetNewClosure() `
+    -JobStarter { param($job) Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments'] } `
+    -JobFinalize {
+        param($job, $pending)
+        $null = Complete-PkProcess -Job $job
+        $done.Jobs++
+        if ($done.Jobs -eq 1) { $pending.Enqueue($job.Clone()) }
+    }.GetNewClosure()
+Test-Assert ($done.Jobs -eq 2 -and $done.Groups -eq 1 -and -not $d.Aborted) ("a retry made with `$job.Clone() starts its own program, with a starter that's only Start-PkProcess (" + $done.Jobs + " of 2 finished, aborted: " + $d.Aborted + ")")
+$cloneCts.Dispose()
+# The first try's output is held for 1 s; the retry runs 3 s, then its own is
+# held for 1 s. Only a wait counted from the first try passes the 3 s limit.
+Reset-Harness
+$feed = @{ Given = $false }
+$tries = [System.Collections.Generic.List[object]]::new()
+$d = Invoke-PkProcessDispatch -MaxConcurrent 1 -StreamTimeoutMs 3000 `
+    -GroupProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return 'g' }.GetNewClosure() `
+    -JobBuilder { param($g) return @(@{ FilePath = $cmdExe; Arguments = '/d /c start /b ping -n 2 127.0.0.1' }) }.GetNewClosure() `
+    -JobFinalize {
+        param($job, $pending)
+        $tries.Add((Complete-PkProcess -Job $job))
+        if ($tries.Count -eq 1) { $again = $job.Clone(); $again['Arguments'] = '/d /c ping -n 4 127.0.0.1 >nul & start /b ping -n 2 127.0.0.1'; $pending.Enqueue($again) }
+    }.GetNewClosure()
+Test-Assert ($tries.Count -eq 2 -and -not $tries[1].StreamTimedOut) ("and its output gets a wait of its own (" + (@($tries | ForEach-Object { 'timed out: ' + $_.StreamTimedOut + ', ' + ([string]$_.Stdout).Length + ' characters' }) -join '; ') + ")")
+
+# A starter's hashtable can have a field of its own named Keys.
+Reset-Harness
+$done = @{ Groups = 0; Jobs = 0; Kept = '' }
+$d = Invoke-HarnessOneGroupDispatch -Done $done `
+    -JobStarter { param($job) $s = Start-PkProcess -FilePath $job['FilePath'] -Arguments $job['Arguments']; $s['Keys'] = 'mine'; return $s } `
+    -JobFinalize { param($job, $pending) $null = Complete-PkProcess -Job $job; $done.Jobs++; $done.Kept = $job['Keys'] }.GetNewClosure()
+Test-Assert ($done.Jobs -eq 1 -and $done.Kept -eq 'mine' -and $d.JobStarterFailedCount -eq 0) ("a starter whose hashtable has a key named Keys still works (" + $d.JobStarterFailedCount + " failed, kept '" + $done.Kept + "')")
+
 # Complete-PkProcess on a job with no read tasks.
 $bare = Start-PkProcess -FilePath $cmdExe -Arguments '/c exit 5'
 $null = Wait-PkProcess -Process $bare.Proc -TimeoutMs 5000
@@ -1142,6 +1185,23 @@ foreach ($fetchCase in 'GroupProvider', 'JobBuilder', 'GroupCompleteCallback', '
     $d = Invoke-PkProcessDispatch @fetchParams
     Test-Assert ($d.Aborted -and $fetch.AbortedAt -ge 1 -and $fetch.AskedAfter -eq 0 -and $fetch.LateBuilds -eq 0) ("dispatch: a -" + $fetchCase + " that requests an abort while groups are fetched gets no more groups (asked " + $fetch.AskedAfter + " more time(s) after the abort, " + $fetch.LateBuilds + " built)")
 }
+
+# A worker stuck in a .NET call is abandoned when the abort times out. Once the
+# call returns, all of its $CancelToken still works, the WaitHandle included.
+Reset-Harness
+$leftLog = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+$leftPolls = @{ Count = 0 }
+$out = Invoke-PkRun {
+    Invoke-PkRunspaceBatch -MaxConcurrent 1 -AbortTimeoutSeconds 0 -JobParams @(@{ Log = $leftLog }) -PollCallback { if (++$leftPolls.Count -eq 3) { Request-PkAbort } } -WorkerScript {
+        param($Log, $CancelToken)
+        [System.Threading.Thread]::Sleep(3000)
+        try { $Log.Enqueue('canceled: ' + $CancelToken.WaitHandle.WaitOne(0)) } catch { $Log.Enqueue('error: ' + $_) }
+    }
+}
+$leftBefore = $leftLog.Count
+$leftWait = [System.Diagnostics.Stopwatch]::StartNew()
+while ($leftLog.Count -eq 0 -and $leftWait.ElapsedMilliseconds -lt 15000) { Start-Sleep -Milliseconds 50 }
+Test-Assert ($out.ForceStoppedCount -eq 1 -and $leftBefore -eq 0 -and ($leftLog.ToArray() -join '; ') -eq 'canceled: True') ("a worker abandoned by an abort can still use its token's WaitHandle (" + ($leftLog.ToArray() -join '; ') + ")")
 
 # Your own long step inside Invoke-PkRun has to poll.
 Reset-Harness
@@ -1506,6 +1566,34 @@ Test-Assert $threw "-JobParams with a non-hashtable entry fails with a message n
 $threw = $false
 try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }, $null) -WorkerScript { param($Id) } } catch { $threw = ($_.ToString() -like '*entry 1 is not a hashtable*') }
 Test-Assert $threw "-JobParams with a `$null entry fails the same way"
+
+# Keys named like a hashtable's own properties: $job.Keys is then that entry.
+$propWorker = { param($Path, [Parameter(Mandatory)]$Keys, $Count, $Values) return ($Path + '|' + ($Keys -join ',') + '|' + $Count + '|' + ($Values -join ',')) }
+$propGot = [System.Collections.Generic.List[object]]::new(); $propError = $null
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Path = 'x'; Keys = @('a', 'b'); Count = 9; Values = @('v') }) -WorkerScript $propWorker -ResultHandler { param($r) $propGot.Add($r) }.GetNewClosure() } catch { $propError = [string]$_ }
+Test-Assert ($propGot.Count -eq 1 -and $propGot[0] -eq 'x|a,b|9|v') ("-JobParams: keys named Keys, Count and Values reach the worker (" + ($propGot -join '; ') + $propError + ")")
+$propGot = [System.Collections.Generic.List[object]]::new(); $propError = $null; $feed = @{ Given = $false }
+try {
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -WorkerScript $propWorker -ResultHandler { param($r) $propGot.Add($r) }.GetNewClosure() -NextJobProvider {
+        if ($feed.Given) { return $null }
+        $feed.Given = $true; return @{ Path = 'x'; Keys = @('a', 'b'); Count = 9; Values = @('v') }
+    }.GetNewClosure()
+} catch { $propError = [string]$_ }
+Test-Assert ($propGot.Count -eq 1 -and $propGot[0] -eq 'x|a,b|9|v') ("-NextJobProvider: the same (" + ($propGot -join '; ') + $propError + ")")
+# And they don't hide what the job checks look for.
+$propMissed = @(foreach ($propCase in @(
+        @{ Name = 'a scriptblock next to Keys'; Job = @{ Path = { 1 }; Keys = 'Keys' }; Says = '*scriptblock*' },
+        @{ Name = 'a scriptblock next to Values'; Job = @{ Path = @{ Values = 'v'; Run = { 1 } }; Keys = 'k' }; Says = '*scriptblock*' },
+        @{ Name = 'an [ordered] one'; Job = @{ Path = [ordered]@{ Values = 'v'; Run = { 1 } }; Keys = 'k' }; Says = '*scriptblock*' })) {
+    $propError = 'accepted'
+    try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @($propCase.Job) -WorkerScript { param($Path, $Keys) } } catch { $propError = [string]$_ }
+    if ($propError -notlike $propCase.Says) { $propCase.Name + ': ' + $propError }
+})
+$propTwice = [hashtable]::new(); $propTwice['Keys'] = 'k'; $propTwice['Count'] = 1; $propTwice['Path'] = 1; $propTwice['path'] = 2
+$propError = 'accepted'; $feed = @{ Given = $false }
+try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -WorkerScript $propWorker -NextJobProvider { if ($feed.Given) { return $null }; $feed.Given = $true; return $propTwice }.GetNewClosure() } catch { $propError = [string]$_ }
+if ($propError -notlike '*differ only in case*') { $propMissed += 'two keys differing in case: ' + $propError }
+Test-Assert ($propMissed.Count -eq 0) ("a key named Keys, Count or Values doesn't hide a scriptblock or a repeated key (missed: " + ($propMissed -join '; ') + ")")
 
 # A shared budget leaves the thread pool's minimum alone too.
 $bigBudget = [System.Threading.SemaphoreSlim]::new(150, 150)
