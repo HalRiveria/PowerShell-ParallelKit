@@ -2696,6 +2696,74 @@ $lookupOut = ([string]$lookup.Stdout + [string]$lookup.Stderr).Trim() -replace '
 Test-Assert ($lookupOut -match 'script fn=6' -and $lookupOut -match 'inner fn=40') ("in a script run from a prompt, -SharedFunctionNames finds the script's functions and ones defined inside a function (" + $lookupOut + ")")
 Test-Assert ($lookupOut -match 'unlisted=MissingFunction' -and $lookupOut -match 'script var=ScriptVariable') "and Test-PkWorkerSafety still reads their source: unlisted ones and `$script: use are flagged"
 
+# PowerShell skips a throw while $ErrorActionPreference is SilentlyContinue (or
+# Ignore, which 5.1 doesn't take there) and no try is up the call stack. The
+# kit's own must still stop the call that's refused, and callbacks still run
+# under the script's preference. Needs a fresh process, since here the harness's
+# preference counts.
+$prefScript = Join-Path $env:TEMP ("pk-pref-" + [guid]::NewGuid().ToString("N") + ".ps1")
+[System.IO.File]::WriteAllText($prefScript, ". '" + $kitPath + "'`r`n" + @'
+$cmd = @{ FilePath = $env:ComSpec; Arguments = '/d /c exit 0' }
+$box = @{ Got = $null }
+$keep = { param($r) $box.Got = $r }
+$preferences = @('SilentlyContinue')
+if ($PSVersionTable.PSVersion.Major -ge 6) { $preferences += 'Ignore' }
+foreach ($preference in $preferences) {
+    $ErrorActionPreference = $preference
+    $wentOn = @()
+    $box.Got = $null
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) "ran with '$undeclared'" } -ResultHandler $keep
+    if ($null -ne $box.Got) { $wentOn += 'refused worker' }
+    Request-PkAbort
+    $r = $null; $r = Invoke-PkProcessWithTimeout @cmd
+    if ($null -ne $r) { $wentOn += 'start during an abort' }
+    Reset-PkAbortState
+    $r = $null; $r = Invoke-PkProcessBatch -Commands @($cmd) -MaxConcurrent 0
+    if ($null -ne $r) { $wentOn += 'batch -MaxConcurrent 0' }
+    $r = $null; $r = Invoke-PkProcessDispatch -MaxConcurrent 0 -GroupProvider { } -JobBuilder { } -JobFinalize { }
+    if ($null -ne $r) { $wentOn += 'dispatcher -MaxConcurrent 0' }
+    $r = $null; $r = Invoke-PkRunspaceBatch -MaxConcurrent 0 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) $Id }
+    if ($null -ne $r) { $wentOn += 'runspace jobs -MaxConcurrent 0' }
+    $r = $null; $r = Start-PkProcess -FilePath 'pk-harness-no-such-program.exe'
+    if ($null -ne $r) { $wentOn += 'missing program' }
+    $r = $null; $r = Start-PkProcess @cmd -MaxOutputChars -1
+    if ($null -ne $r) { $wentOn += 'Start-PkProcess' }
+    $r = $null; $r = ConvertTo-PkArgumentString @("a`0b")
+    if ($null -ne $r) { $wentOn += 'ConvertTo-PkArgumentString' }
+    $job = Start-PkProcess @cmd
+    $null = Wait-PkProcess -Process $job.Proc -TimeoutMs 10000
+    $r = $null; $r = Wait-PkProcess -Process $job.Proc -TimeoutMs -1
+    if ($null -ne $r) { $wentOn += 'Wait-PkProcess' }
+    $r = $null; $r = Complete-PkProcess -Job $job -StreamTimeoutMs -2
+    if ($null -ne $r) { $wentOn += 'Complete-PkProcess' }
+    $null = Complete-PkProcess -Job $job -Dispose
+    $box.Got = $null
+    $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Preference = $preference }) -ResultHandler $keep -WorkerScript {
+        param($Preference)
+        $ErrorActionPreference = $Preference
+        $r = Invoke-PkProcessBatch -Commands @(@{ FilePath = $env:ComSpec; Arguments = '/d /c exit 0' }) -MaxConcurrent 0
+        if ($null -ne $r) { 'went on' }
+    }
+    if ($null -ne $box.Got) { $wentOn += 'in a worker' }
+    $preference + ' went on: [' + ($wentOn -join ', ') + ']'
+}
+foreach ($preference in 'SilentlyContinue', 'Stop') {
+    $ErrorActionPreference = $preference
+    $box.Got = 'nothing'
+    try { $null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) $Id } -ResultHandler { param($r) $box.Got = 'stopped'; Write-Error 'mine'; $box.Got = 'carried on' } } catch { }
+    'callback under ' + $preference + ' ' + $box.Got
+}
+# No try here: a .NET error in a callback stops the script only under Stop.
+$ErrorActionPreference = 'Stop'
+$null = Invoke-PkRunspaceBatch -MaxConcurrent 1 -JobParams @(@{ Id = 1 }) -WorkerScript { param($Id) $Id } -ResultHandler { param($r) [int]::Parse('x') }
+'went past a .NET error under Stop'
+'@)
+$pref = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $prefScript) -TimeoutMs 60000
+[System.IO.File]::Delete($prefScript)
+$prefOut = ([string]$pref.Stdout + [string]$pref.Stderr).Trim() -replace '\s+', ' '
+Test-Assert ($prefOut -like '*SilentlyContinue went on: `[`]*' -and $prefOut -notmatch 'went on: \[[^\]]') ("a script's `$ErrorActionPreference = 'SilentlyContinue' doesn't switch the kit's own errors off (" + $prefOut + ")")
+Test-Assert ($prefOut -like '*callback under SilentlyContinue carried on*callback under Stop stopped*' -and $prefOut -notlike '*went past a .NET error*') "and callbacks still run under the script's preference"
+
 # A module's private function can be shared, when the script that loaded
 # the kit calls into that module.
 $modDir = Join-Path $env:TEMP ("pk-harness-mod-" + $PID)
