@@ -170,7 +170,7 @@ public static class PkState
     // A session keeps the types it compiled first. Bump this, and the check
     // after the type definitions in ParallelKit.ps1, once in a release that
     // changes any of the kit's C#.
-    public const int TypesVersion = 16;
+    public const int TypesVersion = 17;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from
     // worker runspaces, and List<T> is not safe for concurrent writers.
@@ -832,10 +832,15 @@ public static class PkChildProcessJob
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
 
-    // A full path's 8.3 short form, or null if it has none that differs. Asked
-    // with the \\?\ prefix (needed past 260 characters on PowerShell 7), answered without
-    // it, since CreateProcess refuses a prefixed program path.
-    public static string GetShortPath(string path)
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFullPathName(string lpFileName, uint nBufferLength, StringBuilder lpBuffer, IntPtr lpFilePart);
+
+    // A full path in a form shorter than limit characters: without its . and ..
+    // parts if that's enough, else its 8.3 short form; null if neither is. The
+    // short form is asked for with the \\?\ prefix (needed past 260 characters
+    // on PowerShell 7) and returned without it, since CreateProcess refuses a
+    // prefixed program path.
+    public static string GetShortPath(string path, int limit)
     {
         if (string.IsNullOrEmpty(path)) { return null; }
         // .NET Framework throws here on characters like " and |; it's asked
@@ -845,9 +850,18 @@ public static class PkChildProcessJob
         string full = path.Replace('/', '\\');
         if (!full.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
-            if (full.StartsWith(@"\\", StringComparison.Ordinal)) { full = @"\\?\UNC\" + full.Substring(2); }
-            else if (full.Length > 1 && full[1] == ':' && full.Length > 2 && full[2] == '\\') { full = @"\\?\" + full; }
-            else { return null; }   // \folder or C:folder: relative to a current drive or folder
+            bool unc = full.StartsWith(@"\\", StringComparison.Ordinal);
+            if (!unc && !(full.Length > 2 && full[1] == ':' && full[2] == '\\')) { return null; }   // \folder or C:folder: relative to a current drive or folder
+            // \\?\ turns off the handling of . and .., so they go first.
+            StringBuilder fb = new StringBuilder(full.Length + 1);
+            uint f = GetFullPathName(full, (uint)fb.Capacity, fb, IntPtr.Zero);
+            if (f > 0 && f < fb.Capacity)
+            {
+                string collapsed = fb.ToString();
+                if (collapsed.Length < limit) { return collapsed; }
+                full = collapsed;
+            }
+            full = unc ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
         }
         StringBuilder sb = new StringBuilder(full.Length + 1);
         uint n = GetShortPathName(full, sb, (uint)sb.Capacity);
@@ -861,8 +875,7 @@ public static class PkChildProcessJob
         string s = sb.ToString();
         if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { s = @"\\" + s.Substring(8); }
         else if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { s = s.Substring(4); }
-        if (string.Equals(s, path, StringComparison.OrdinalIgnoreCase)) { return null; }
-        return s;
+        return s.Length < limit ? s : null;
     }
 
     private static StringBuilder BuildCommandLine(string fileName, string arguments)
@@ -1080,7 +1093,7 @@ public static class PkChildProcessJob
 
 # Another version's compiled types stay loaded: say so rather than fail later.
 # Keep in step with [PkState]::TypesVersion.
-if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 16) {
+if ((& { try { [PkState]::TypesVersion } catch { 0 } }) -ne 17) {
     throw "ParallelKit: this PowerShell session already loaded a different version of the kit, and its compiled parts can't be swapped out. Close this window and start a new one."
 }
 
@@ -1788,7 +1801,7 @@ function Start-PkProcessCore {
                 break
             } catch {
                 if ($null -ne $firstError) {
-                    # The 8.3 short-name retry failed too: put the paths back
+                    # The retry with shorter paths failed too: put the paths back
                     # and throw the first error.
                     $psi.FileName = $longFile
                     $psi.WorkingDirectory = $longDir
@@ -1797,17 +1810,20 @@ function Start-PkProcessCore {
                 $firstError = $_
                 # Windows won't start a program by a path of 260+ characters or
                 # in a folder of 259+, even with long paths on. Try once more
-                # with the 8.3 short names, where the volume has them.
+                # without their . and .. parts, or with the 8.3 short names,
+                # where the volume has them.
                 $longFile = $psi.FileName
                 $longDir = $psi.WorkingDirectory
                 $shortFile = $null
                 $shortDir = $null
-                if ($longFile.Length -ge 260) { $shortFile = [PkChildProcessJob]::GetShortPath($longFile) }
-                if ($longDir.Length -ge 259) { $shortDir = [PkChildProcessJob]::GetShortPath($longDir) }
-                if ($null -eq $shortFile -and $null -eq $shortDir) {
+                $fileTooLong = $false
+                $dirTooLong = $false
+                if ($longFile.Length -ge 260) { $shortFile = [PkChildProcessJob]::GetShortPath($longFile, 260); $fileTooLong = $null -eq $shortFile }
+                if ($longDir.Length -ge 259) { $shortDir = [PkChildProcessJob]::GetShortPath($longDir, 259); $dirTooLong = $null -eq $shortDir }
+                if ($fileTooLong -or $dirTooLong -or ($null -eq $shortFile -and $null -eq $shortDir)) {
                     # Windows' own error doesn't say the length is why.
-                    if ($longFile.Length -ge 260) { $lengthNote = "The program's path is " + $longFile.Length + " characters: Windows won't start a program by a path of 260 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
-                    elseif ($longDir.Length -ge 259) { $lengthNote = "The working folder's path is " + $longDir.Length + " characters: Windows won't start a program in a folder of 259 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    if ($fileTooLong) { $lengthNote = "The program's path is " + $longFile.Length + " characters: Windows won't start a program by a path of 260 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
+                    elseif ($dirTooLong) { $lengthNote = "The working folder's path is " + $longDir.Length + " characters: Windows won't start a program in a folder of 259 or more, and the kit found no 8.3 short name to try instead. Use a shorter path." }
                     throw
                 }
                 if ($null -ne $shortFile) { $psi.FileName = $shortFile }

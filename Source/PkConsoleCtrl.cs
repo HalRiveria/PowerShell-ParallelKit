@@ -128,7 +128,7 @@ public static class PkState
     // A session keeps the types it compiled first. Bump this, and the check
     // after the type definitions in ParallelKit.ps1, once in a release that
     // changes any of the kit's C#.
-    public const int TypesVersion = 16;
+    public const int TypesVersion = 17;
 
     // Locked: Register-/Unregister-PkCancellationSource are callable from
     // worker runspaces, and List<T> is not safe for concurrent writers.
