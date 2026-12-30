@@ -90,7 +90,9 @@ try {
     foreach ($t in @($running)) {
         try { $t.Proc.Kill(); $null = $t.Proc.WaitForExit(5000) } catch { }  # it may have exited already
     }
-    # Up to 5 s: a killed trial's files can stay in use a moment longer.
+    # Up to 5 s: a killed trial's files can stay in use a moment longer. The same
+    # loop is in Testing/stop-in-call/run.ps1 and Build/Update-ParallelKitCSharp.ps1:
+    # each script runs on its own.
     for ($i = 0; $i -lt 20 -and [System.IO.Directory]::Exists($work); $i++) {
         if ($i -gt 0) { [System.Threading.Thread]::Sleep(250) }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

@@ -155,6 +155,8 @@ try {
 } finally {
     $env:TEMP = $savedTemp; $env:TMP = $savedTmp
     # Up to 5 s: after a Ctrl+C, a compiler can hold its files a moment longer.
+    # The same loop is in Testing/cmdlet-hang/run.ps1 and
+    # Testing/stop-in-call/run.ps1: each script runs on its own.
     for ($i = 0; $i -lt 20 -and [System.IO.Directory]::Exists($work); $i++) {
         if ($i -gt 0) { [System.Threading.Thread]::Sleep(250) }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

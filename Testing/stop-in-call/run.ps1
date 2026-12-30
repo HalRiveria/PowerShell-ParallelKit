@@ -246,7 +246,9 @@ public static class PkProbeSender {
     foreach ($p in $child, $sender) {
         try { if ($null -ne $p -and -not $p.HasExited) { $p.Kill(); $null = $p.WaitForExit(5000) } } catch { }  # it may have exited between the check and the kill
     }
-    # Up to 5 s: a killed child's files can stay in use a moment longer.
+    # Up to 5 s: a killed child's files can stay in use a moment longer. The same
+    # loop is in Testing/cmdlet-hang/run.ps1 and Build/Update-ParallelKitCSharp.ps1:
+    # each script runs on its own.
     for ($i = 0; $i -lt 20 -and [IO.Directory]::Exists($dir); $i++) {
         if ($i -gt 0) { [Threading.Thread]::Sleep(250) }
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
