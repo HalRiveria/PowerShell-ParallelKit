@@ -19,6 +19,46 @@ Set-StrictMode -Version Latest
 # The thread pool's minimum before the kit loads: the kit leaves it alone.
 $poolMinBefore = 0; $poolIoBefore = 0
 [System.Threading.ThreadPool]::GetMinThreads([ref]$poolMinBefore, [ref]$poolIoBefore)
+
+# Where a dump goes: a case in AH that hangs, or the harness itself (the
+# watchdog, below). CI uploads this folder when the harness fails. It's kept, so
+# it isn't in this run's temp folder.
+$harnessDumpDir = if ($env:PK_HARNESS_DUMP_DIR) { $env:PK_HARNESS_DUMP_DIR } else { Join-Path $env:TEMP 'pk-harness-dumps' }
+
+function Remove-HarnessTemp {
+    # Deletes a run's temp folder. If something in it is in use, ends the
+    # programs that belong to the run and tries again for up to 5 s: after a
+    # Ctrl+C some may still be running. Returns whether it's gone.
+    param([string]$Path)
+    for ($i = 0; $i -lt 20; $i++) {
+        try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } catch { }   # in use, or a path too long for 5.1: the next line and the next try
+        # By its \\?\ path, so a path past 260 characters goes too.
+        try { if ([System.IO.Directory]::Exists($Path)) { [System.IO.Directory]::Delete(('\\?\' + $Path), $true) } } catch { }   # still in use: the next try
+        if (-not [System.IO.Directory]::Exists($Path)) { return $true }
+        if ($i -eq 0) {
+            foreach ($c in @(Get-CimInstance Win32_Process -OperationTimeoutSec 10 -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and (([string]$_.ExecutablePath + ' ' + [string]$_.CommandLine).IndexOf($Path + '\', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) })) {
+                Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        [System.Threading.Thread]::Sleep(250)
+    }
+    return $false
+}
+
+# Everything this run and its child processes put in the temp folder goes in one
+# folder of its own, deleted in the finally at the end of this file: also after
+# an error or a Ctrl+C. A run killed outright can't do that, so the next one
+# does: any such folder whose process is gone.
+$savedTemp = $env:TEMP; $savedTmp = $env:TMP; $savedModulePath = $env:PSModulePath
+$harnessTemp = Join-Path $savedTemp ('pk-harness-run-' + $PID)
+foreach ($d in @(Get-ChildItem -LiteralPath $savedTemp -Directory -Filter 'pk-harness-run-*' -ErrorAction SilentlyContinue)) {
+    if ($d.Name -match '^pk-harness-run-(\d+)$' -and ([int]$Matches[1] -eq $PID -or -not (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue))) { $null = Remove-HarnessTemp $d.FullName }
+}
+# The rest of the file, up to that finally, isn't indented.
+try {
+$null = [System.IO.Directory]::CreateDirectory($harnessTemp)
+$env:TEMP = $harnessTemp; $env:TMP = $harnessTemp
+
 # What to load, here and in the child scripts: the .ps1, or a one-line script
 # importing the module made from it. $kitSource is the code that runs; $kitPs1
 # is always the .ps1.
@@ -48,7 +88,6 @@ if ($AsModule) {
     [System.IO.File]::WriteAllText($kitPath, 'Import-Module ParallelKit -RequiredVersion ' + $moduleVersion + "`r`n")
     # Put back at the end. The module analysis cache is left alone: a new, empty
     # one would have every child process analyze every installed module.
-    $savedModulePath = $env:PSModulePath
     $env:PSModulePath = (Join-Path $moduleDir 'mods') + ';' + $savedModulePath
 }
 . $kitPath
@@ -151,10 +190,6 @@ function Write-HarnessDump {
     } catch { return ("no dump: " + $_.Exception.Message) }
 }
 
-# Where a dump goes: a case in AH that hangs, or the harness itself (below).
-# CI uploads this folder when the harness fails.
-$harnessDumpDir = if ($env:PK_HARNESS_DUMP_DIR) { $env:PK_HARNESS_DUMP_DIR } else { Join-Path $env:TEMP 'pk-harness-dumps' }
-
 # With PK_HARNESS_WATCHDOG_MINUTES set (CI: 2), a watchdog dumps, lists and kills
 # this process when no assertion comes for that long (CI's longest gap is ~20 s).
 $script:beatPath = $null
@@ -190,13 +225,14 @@ while (-not $harness.WaitForExit(5000)) {
     } catch { Write-WatchdogLine ("watchdog: its programs couldn't be listed: " + $_.Exception.Message) }
     Write-WatchdogLine 'watchdog: killing the harness and its tree'
     $null = & taskkill.exe /PID $harness.Id /T /F 2>&1
-    if ([System.IO.File]::Exists($beat)) { [System.IO.File]::Delete($beat) }
+    $null = Remove-HarnessTemp 'PK_TEMP'
     exit 1
 }
-if ([System.IO.File]::Exists($beat)) { [System.IO.File]::Delete($beat) }
+# Gone already, unless the harness was killed.
+if ([System.IO.Directory]::Exists('PK_TEMP')) { $null = Remove-HarnessTemp 'PK_TEMP' }
 '@
-    $watchdogBody = $watchdogBody.Replace('PK_PID', [string]$PID).Replace('PK_BEAT', $script:beatPath.Replace("'", "''")).Replace('PK_MINUTES', $watchdogMinutes.ToString([System.Globalization.CultureInfo]::InvariantCulture)).Replace('PK_DUMPDIR', $harnessDumpDir.Replace("'", "''"))
-    $watchdogScript = "function Write-HarnessDump {" + ${function:Write-HarnessDump}.ToString() + "}`n" + $watchdogBody
+    $watchdogBody = $watchdogBody.Replace('PK_PID', [string]$PID).Replace('PK_BEAT', $script:beatPath.Replace("'", "''")).Replace('PK_TEMP', $harnessTemp.Replace("'", "''")).Replace('PK_MINUTES', $watchdogMinutes.ToString([System.Globalization.CultureInfo]::InvariantCulture)).Replace('PK_DUMPDIR', $harnessDumpDir.Replace("'", "''"))
+    $watchdogScript = "function Write-HarnessDump {" + ${function:Write-HarnessDump}.ToString() + "}`nfunction Remove-HarnessTemp {" + ${function:Remove-HarnessTemp}.ToString() + "}`n" + $watchdogBody
     # The same console, no window: what it says lands in this run's output.
     $watchdogInfo = [System.Diagnostics.ProcessStartInfo]::new($selfExe, ('-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($watchdogScript))))
     $watchdogInfo.UseShellExecute = $false
@@ -6159,7 +6195,9 @@ function Get-HarnessSectionLeaks([string]$Source) {
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$parseErrors)
     $bare = { param($Variable) '$' + ($Variable.VariablePath.UserPath -replace '^(script|global|local):', '') }
     $defines = @{}; $uses = [ordered]@{}
-    foreach ($statement in $ast.EndBlock.Statements) {
+    # The sections are inside this file's one top-level try.
+    $statements = foreach ($s in $ast.EndBlock.Statements) { if ($s -is [System.Management.Automation.Language.TryStatementAst]) { $s.Body.Statements; $s.Finally } else { $s } }
+    foreach ($statement in $statements) {
         # What isn't in a section counts as A.
         $id = 'A'
         if ($statement -is [System.Management.Automation.Language.IfStatementAst] -and $statement.Clauses[0].Item1.Extent.Text -match "^Test-HarnessSection '([A-Z]+)'") { $id = $Matches[1] }
@@ -6223,12 +6261,23 @@ $bhOwn = [PkBhOnlyZy]
 Test-Assert ($bhFound -eq 'ZZ uses $bhOnlyZy; ZZ uses Get-BhOnlyZy; ZZ uses [PkBhOnlyZy]') ("the check catches a variable, a function and a type (" + $bhFound + ")")
 
 # -Section itself, in a fresh PowerShell: the named sections and A, nothing
-# else, and a last line that can't be taken for a full pass.
+# else, and a last line that can't be taken for a full pass. Its temp folder
+# holds what a killed run left (no process has that ID), for it to delete.
+$bhTemp = Join-Path $env:TEMP 'pk-harness-bh'
+$null = [System.IO.Directory]::CreateDirectory((Join-Path $bhTemp 'pk-harness-run-999999999\sub'))
+[System.IO.File]::WriteAllText((Join-Path $bhTemp 'pk-harness-run-999999999\sub\left.txt'), 'left')
+$bhSavedTemp = $env:TEMP; $bhSavedTmp = $env:TMP
+$env:TEMP = $bhTemp; $env:TMP = $bhTemp
+try {
 $bhRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Section l,F') -TimeoutMs 120000
 $bhRan = @([regex]::Matches([string]$bhRun.Stdout, '(?m)^=== ([A-Z]+):') | ForEach-Object { $_.Groups[1].Value }) -join ','
 Test-Assert ($bhRun.ExitCode -eq 0 -and $bhRan -eq 'A,F,L' -and $bhRun.Stdout -like '*SECTIONS PASSED, NOT A FULL RUN*A, L, F:*' -and $bhRun.Stdout -notlike '*ALL PASSED*') ("-Section l,F runs A, F and L, and says it isn't a full run (ran " + $bhRan + ", exit " + $bhRun.ExitCode + ")")
 $bhRun = Invoke-PkProcessWithTimeout -FilePath $selfExe -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Section F,ZQ') -TimeoutMs 120000
 Test-Assert ($bhRun.ExitCode -eq 1 -and $bhRun.Stdout -like '*No such section: ZQ.*' -and $bhRun.Stdout -notlike '*===*') ("a section that doesn't exist is refused before anything runs (exit " + $bhRun.ExitCode + ")")
+} finally { $env:TEMP = $bhSavedTemp; $env:TMP = $bhSavedTmp }
+$bhLeft = @(Get-ChildItem -LiteralPath $bhTemp -Force | ForEach-Object { $_.Name })
+Test-Assert ($bhLeft.Count -eq 0) ("both runs deleted their temp files, and what a killed run had left (left: " + ($bhLeft -join ', ') + ")")
+Remove-Item -LiteralPath $bhTemp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ""
 }
 
@@ -7034,13 +7083,11 @@ Write-Host ""
 
 Set-PkMessageHandler -Handler $null
 Reset-PkAbortState
-if ($null -ne $moduleDir) {
-    $env:PSModulePath = $savedModulePath
-    Remove-Item -LiteralPath $moduleDir -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    $env:TEMP = $savedTemp; $env:TMP = $savedTmp; $env:PSModulePath = $savedModulePath
+    # The watchdog's file is in it, and that being gone tells it the run is over.
+    if (-not (Remove-HarnessTemp $harnessTemp)) { Write-Host ("(left " + $harnessTemp + ": something in it is still in use. The next run deletes it.)") }
 }
-
-# Tells the watchdog the run is over.
-if ($script:beatPath) { Remove-Item -LiteralPath $script:beatPath -ErrorAction SilentlyContinue }
 
 Write-Host "==============================================="
 $skipText = ""

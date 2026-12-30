@@ -19,7 +19,6 @@ Set-StrictMode -Version Latest
 function Write-Progress2([string]$line) { [System.IO.File]::AppendAllText($ProgressFile, $line + "`r`n") }
 
 $tempDir = Join-Path $env:TEMP ('pk-cmdlet-hang-' + [guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $tempDir
 
 # Bodies run in the worker right after the gate opens. Each is the first use
 # of its cmdlets in that runspace. Control uses no cmdlets at all.
@@ -99,6 +98,7 @@ $worker = [scriptblock]::Create($workerText)
 
 $exitCode = 0
 try {
+    $null = New-Item -ItemType Directory -Path $tempDir
     for ($round = 1; $round -le $Rounds; $round++) {
         Write-Progress2 "round $round start"
         $ready  = [System.Threading.CountdownEvent]::new($Workers)

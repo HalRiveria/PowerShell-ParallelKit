@@ -46,36 +46,54 @@ $running = [System.Collections.Generic.List[hashtable]]::new()
 $next = 1; $dumps = 0
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
 
-while ($next -le $Trials -or $running.Count -gt 0) {
-    while ($next -le $Trials -and $running.Count -lt $Concurrency) {
-        $progress = Join-Path $runDir ("trial-$next.txt")
-        $argLine = ('-NoProfile -File "{0}" -KitPath "{1}" -Mode {2} -Workers {3} -Rounds {4} -ProgressFile "{5}"' -f
-            $inner, $kit, $Mode, $Workers, $Rounds, $progress)
-        $p = Start-Process -FilePath powershell.exe -ArgumentList $argLine -WindowStyle Hidden -PassThru
-        $running.Add(@{ Trial = $next; Proc = $p; Watch = [System.Diagnostics.Stopwatch]::StartNew(); Progress = $progress })
-        $next++
-    }
-    Start-Sleep -Milliseconds 200
-    foreach ($t in @($running)) {
-        $outcome = $null
-        if ($t.Proc.HasExited) {
-            $outcome = switch ($t.Proc.ExitCode) { 0 { 'ok' } 3 { 'crash' } default { 'error' } }
-        } elseif ($t.Watch.Elapsed.TotalSeconds -gt $TimeoutSec) {
-            $outcome = 'hang'
-            if ($dumps -lt $DumpFirst) {
-                $dumpPath = Join-Path $runDir ("trial-$($t.Trial)-pid$($t.Proc.Id).dmp")
-                try { if ([PkStressDump]::Write($t.Proc, $dumpPath)) { $dumps++ } } catch { Write-Warning "dump failed: $_" }
-            }
-            try { $t.Proc.Kill() } catch { }  # it may have exited between the check and the kill
+# The trials' temp folder: one that hangs is killed, and can't delete its own files.
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ('pk-cmdlet-hang-run-' + $PID)
+$savedTemp = $env:TEMP; $savedTmp = $env:TMP
+try {
+    $null = New-Item -ItemType Directory -Path $work -Force
+    $env:TEMP = $work; $env:TMP = $work
+    while ($next -le $Trials -or $running.Count -gt 0) {
+        while ($next -le $Trials -and $running.Count -lt $Concurrency) {
+            $progress = Join-Path $runDir ("trial-$next.txt")
+            $argLine = ('-NoProfile -File "{0}" -KitPath "{1}" -Mode {2} -Workers {3} -Rounds {4} -ProgressFile "{5}"' -f
+                $inner, $kit, $Mode, $Workers, $Rounds, $progress)
+            $p = Start-Process -FilePath powershell.exe -ArgumentList $argLine -WindowStyle Hidden -PassThru
+            $running.Add(@{ Trial = $next; Proc = $p; Watch = [System.Diagnostics.Stopwatch]::StartNew(); Progress = $progress })
+            $next++
         }
-        if ($null -eq $outcome) { continue }
-        $lines = @(); if (Test-Path $t.Progress) { $lines = @(Get-Content $t.Progress) }
-        $lastRound = ($lines | Where-Object { $_ -match '^round (\d+) start' } | Select-Object -Last 1) -replace '^round (\d+).*', '$1'
-        $notes = ($lines | Where-Object { $_ -match 'gate-timeout|crash|error' }) -join ' | '
-        if ($outcome -eq 'error') { $notes = ('exit 0x{0:X8} ' -f $t.Proc.ExitCode) + $notes }
-        $results.Add([pscustomobject]@{ Trial = $t.Trial; Outcome = $outcome; Round = $lastRound; Seconds = [math]::Round($t.Watch.Elapsed.TotalSeconds, 1); Notes = $notes })
-        if ($outcome -ne 'ok') { Write-Host ("trial {0}: {1} in round {2} {3}" -f $t.Trial, $outcome, $lastRound, $notes) -ForegroundColor Yellow }
-        $null = $running.Remove($t)
+        Start-Sleep -Milliseconds 200
+        foreach ($t in @($running)) {
+            $outcome = $null
+            if ($t.Proc.HasExited) {
+                $outcome = switch ($t.Proc.ExitCode) { 0 { 'ok' } 3 { 'crash' } default { 'error' } }
+            } elseif ($t.Watch.Elapsed.TotalSeconds -gt $TimeoutSec) {
+                $outcome = 'hang'
+                if ($dumps -lt $DumpFirst) {
+                    $dumpPath = Join-Path $runDir ("trial-$($t.Trial)-pid$($t.Proc.Id).dmp")
+                    try { if ([PkStressDump]::Write($t.Proc, $dumpPath)) { $dumps++ } } catch { Write-Warning "dump failed: $_" }
+                }
+                try { $t.Proc.Kill() } catch { }  # it may have exited between the check and the kill
+            }
+            if ($null -eq $outcome) { continue }
+            $lines = @(); if (Test-Path $t.Progress) { $lines = @(Get-Content $t.Progress) }
+            $lastRound = ($lines | Where-Object { $_ -match '^round (\d+) start' } | Select-Object -Last 1) -replace '^round (\d+).*', '$1'
+            $notes = ($lines | Where-Object { $_ -match 'gate-timeout|crash|error' }) -join ' | '
+            if ($outcome -eq 'error') { $notes = ('exit 0x{0:X8} ' -f $t.Proc.ExitCode) + $notes }
+            $results.Add([pscustomobject]@{ Trial = $t.Trial; Outcome = $outcome; Round = $lastRound; Seconds = [math]::Round($t.Watch.Elapsed.TotalSeconds, 1); Notes = $notes })
+            if ($outcome -ne 'ok') { Write-Host ("trial {0}: {1} in round {2} {3}" -f $t.Trial, $outcome, $lastRound, $notes) -ForegroundColor Yellow }
+            $null = $running.Remove($t)
+        }
+    }
+} finally {
+    $env:TEMP = $savedTemp; $env:TMP = $savedTmp
+    # Stopped early (Ctrl+C), trials are still running, in windows of their own.
+    foreach ($t in @($running)) {
+        try { $t.Proc.Kill(); $null = $t.Proc.WaitForExit(5000) } catch { }  # it may have exited already
+    }
+    # Up to 5 s: a killed trial's files can stay in use a moment longer.
+    for ($i = 0; $i -lt 20 -and [System.IO.Directory]::Exists($work); $i++) {
+        if ($i -gt 0) { [System.Threading.Thread]::Sleep(250) }
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
