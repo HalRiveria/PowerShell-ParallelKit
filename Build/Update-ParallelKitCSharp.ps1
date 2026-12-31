@@ -92,7 +92,11 @@ if (-not $Compile) { exit 0 }
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("pk-csharp-" + [System.Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $work
 $failed = [System.Collections.Generic.List[string]]::new()
+$savedTemp = $env:TEMP; $savedTmp = $env:TMP
 try {
+    # dotnet leaves folders and logs of its own in the temp folder: they go in
+    # $work, and are deleted with it.
+    $env:TEMP = $work; $env:TMP = $work
     # The .NET Framework 4.x compiler, as Add-Type on 5.1 uses it.
     $frameworkDir = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
     $csc = Join-Path $env:SystemRoot ("Microsoft.NET\" + $frameworkDir + "\v4.0.30319\csc.exe")
@@ -149,7 +153,14 @@ try {
         else { Write-Host ("dotnet (" + $targetFramework + ", LangVersion 5): " + $source.Name + " compiles with no warnings.") }
     }
 } finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    $env:TEMP = $savedTemp; $env:TMP = $savedTmp
+    # Up to 5 s: after a Ctrl+C, a compiler can hold its files a moment longer.
+    # The same loop is in Testing/cmdlet-hang/run.ps1 and
+    # Testing/stop-in-call/run.ps1: each script runs on its own.
+    for ($i = 0; $i -lt 20 -and [System.IO.Directory]::Exists($work); $i++) {
+        if ($i -gt 0) { [System.Threading.Thread]::Sleep(250) }
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 if ($failed.Count -gt 0) {
     Write-Host ("Didn't compile cleanly: " + ($failed -join ', ') + ".") -ForegroundColor Red
